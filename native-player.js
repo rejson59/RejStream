@@ -31,6 +31,7 @@ import {
   Download,
   Activity,
   Bug,
+  Link,
 } from "lucide";
 // Every icon below is rendered through lucide, so the player keeps one soft,
 // rounded language even when it is mounted after the page-wide icon pass.
@@ -64,6 +65,7 @@ const ICONS = {
   Download,
   Activity,
   Bug,
+  Link,
 };
 const icon = (name, className = "") =>
   `<i data-lucide="${name}"${className ? ` class="${className}"` : ""} aria-hidden="true"></i>`;
@@ -237,6 +239,7 @@ export function mountNativePlayer(
   let bufferingLogged = false;
   let watchdogTimer = 0;
   let sourceReady = false;
+  let failureKind = "network";
   const logs = readSessionLog();
   const settings = { ...DEFAULT_SETTINGS, ...readStore(SETTINGS_KEY, {}) };
   const volumeNumber = Number(settings.volume);
@@ -283,11 +286,13 @@ export function mountNativePlayer(
               <p class="alert-diag" hidden></p>
               <div class="alert-actions">
                 <button type="button" class="alert-btn primary alert-copy-log">${icon("copy")}<span>Kopiuj log</span></button>
+                <button type="button" class="alert-btn alert-copy-url" hidden>${icon("link")}<span>Kopiuj link</span></button>
                 <button type="button" class="alert-btn alert-check">${icon("activity")}<span>Sprawdź źródło</span></button>
                 <button type="button" class="alert-btn alert-retry">${icon("rotate-cw")}<span>Spróbuj ponownie</span></button>
                 <button type="button" class="alert-btn ghost alert-details" aria-expanded="false">${icon("file-text")}<span>Szczegóły</span></button>
                 <a class="alert-btn ghost alert-open" target="_blank" rel="noopener noreferrer" hidden>${icon("arrow-up-right")}<span>Otwórz link</span></a>
               </div>
+              <p class="alert-status" role="status"></p>
               <pre class="alert-log" hidden aria-label="Log diagnostyczny odtwarzacza"></pre>
               <p class="alert-foot">Log zawiera pełny adres źródła i zostaje w tej przeglądarce — nic nie wysyłamy.</p>
             </div>
@@ -404,6 +409,8 @@ export function mountNativePlayer(
   const alertRetry = root.querySelector(".alert-retry");
   const alertCheck = root.querySelector(".alert-check");
   const alertCopy = root.querySelector(".alert-copy-log");
+  const alertCopyURL = root.querySelector(".alert-copy-url");
+  const alertStatus = root.querySelector(".alert-status");
   const sheetStatus = root.querySelector(".sheet-status");
   const seek = root.querySelector(".native-seek");
   const seekWrap = root.querySelector(".native-seek-wrap");
@@ -533,13 +540,17 @@ export function mountNativePlayer(
       return false;
     }
   }
+  function setAlertStatus(text, tone = "") {
+    alertStatus.textContent = text || "";
+    alertStatus.classList.toggle("is-error", tone === "error");
+    alertStatus.classList.toggle("is-ok", tone === "ok");
+  }
   function setSheetStatus(text, tone = "") {
     sheetStatus.textContent = text || "";
     sheetStatus.classList.toggle("is-error", tone === "error");
     sheetStatus.classList.toggle("is-ok", tone === "ok");
   }
-  async function copyLog() {
-    const text = formatLog();
+  async function copyText(text) {
     let ok = false;
     try {
       if (navigator.clipboard?.writeText) {
@@ -548,13 +559,18 @@ export function mountNativePlayer(
       }
     } catch {}
     if (!ok) ok = fallbackCopy(text);
+    return ok;
+  }
+  async function copyLog() {
+    const text = formatLog();
+    const ok = await copyText(text);
     const noteText = ok
       ? "Skopiowano log diagnostyczny do schowka."
       : "Nie udało się skopiować. Otwórz „Szczegóły”, zaznacz log i skopiuj ręcznie.";
     pushLog(ok ? "info" : "warn", noteText);
     note.textContent = noteText;
     setSheetStatus(noteText, ok ? "ok" : "error");
-    setAlertDiag(noteText, ok ? "ok" : "error");
+    setAlertStatus(noteText, ok ? "ok" : "error");
     return ok;
   }
   function downloadLog() {
@@ -585,16 +601,18 @@ export function mountNativePlayer(
     alertDiag.classList.toggle("is-error", tone === "error");
     alertDiag.classList.toggle("is-ok", tone === "ok");
   }
-  function showAlert({ title, text, code } = {}) {
+  function showAlert({ title, text } = {}) {
     alertTitle.textContent = title || "Nie udało się odtworzyć";
     alertText.textContent = text || "";
     setAlertDiag("");
+    setAlertStatus("");
     alertLog.hidden = true;
     alertLog.textContent = "";
     alertDetails.setAttribute("aria-expanded", "false");
     const url = current.isLocal ? "" : current.url;
     alertOpen.hidden = !url;
     alertCheck.hidden = !url;
+    alertCopyURL.hidden = !url;
     if (url) alertOpen.href = url;
     alertBox.hidden = false;
     player.classList.add("has-alert");
@@ -656,7 +674,7 @@ export function mountNativePlayer(
       return {
         title: "Brak dostępu do strumienia",
         text:
-          "Playlisty nie udało się pobrać. Najczęściej to brak nagłówka CORS, wygasły token, blokada hotlinkingu albo adres nie jest playlistą HLS.",
+          "Playlisty nie udało się pobrać: serwer nie odpowiada albo blokuje odczyt z innej strony (CORS). Czasem winna jest blokada reklam, VPN lub antywirus, a czasem wygasły token. Sprawdź link w nowej karcie albo kliknij „Sprawdź źródło”.",
         code,
       };
     if (type === "mediaError")
@@ -726,6 +744,8 @@ export function mountNativePlayer(
       } else {
         ok = true;
         summary = `Serwer odpowiada: HTTP ${response.status}, ${type}. CORS pozwala przeczytać odpowiedź.`;
+        if (failureKind === "media")
+          summary += " Sam plik jest osiągalny — problemem jest kodek/format, nie link.";
       }
       if (current.kind === "hls" && response.ok) {
         let text = "";
@@ -763,12 +783,45 @@ export function mountNativePlayer(
       }
     } catch (error) {
       ok = false;
-      summary =
-        "Nie udało się odczytać odpowiedzi. To typowy objaw braku CORS, blokady hotlinkingu, wygasłego linku lub mieszanej treści (http na stronie https). Otwórz link w nowej karcie — jeśli tam działa, problemem jest CORS.";
       pushLog(
-        "error",
-        `diagnostyka: fetch nie doszedł (${error?.name || "Error"}: ${error?.message || error})`,
+        "warn",
+        `diagnostyka: żądanie CORS nie doszło (${error?.name || "Error"}: ${error?.message || error})`,
+        { url },
       );
+      // A no-cors request still proves the host is reachable: opaque responses
+      // resolve even without Access-Control-Allow-Origin. If this also fails,
+      // the domain is blocked locally (adblock/VPN/DNS) or truly dead.
+      let reachable = false;
+      try {
+        await fetch(url, {
+          mode: "no-cors",
+          cache: "no-store",
+          credentials: "omit",
+        });
+        reachable = true;
+        pushLog("info", "diagnostyka: serwer osiągalny, brak nagłówka CORS");
+      } catch (probeError) {
+        pushLog(
+          "error",
+          `diagnostyka: żądanie bez CORS też nie doszło (${probeError?.name || "Error"}: ${probeError?.message || probeError})`,
+        );
+      }
+      if (reachable) {
+        summary =
+          failureKind === "media"
+            ? "Serwer odpowiada, ale strona nie może odczytać pliku (CORS). Odtwarzacz wideo może jednak grać bez CORS, więc przyczyną jest raczej nieobsługiwany kodek lub kontener — sprawdź kod błędu powyżej."
+            : "Serwer odpowiada, ale nie pozwala stronie odczytać playlisty (brak nagłówka CORS lub odmowa dostępu, np. wygasły token). Przeglądarka blokuje odtwarzanie i strona nie może tego obejść. Otwórz link w VLC — w przeglądarce zadziała tylko na stronie samego serwera.";
+        pushLog(
+          "error",
+          failureKind === "media"
+            ? "diagnostyka: brak CORS — plik nadal może działać w <video>, winny jest raczej kodek"
+            : "diagnostyka: brak CORS — odtwarzanie w przeglądarce zablokowane",
+        );
+      } else {
+        summary =
+          "Przeglądarka nie może połączyć się z serwerem: domena jest zablokowana (blokada reklam, VPN, antywirus), brakuje DNS albo link jest martwy. Wyłącz blokadę/VPN dla tej strony i spróbuj w Chrome lub Edge. Jeśli link nie otwiera się też w nowej karcie, serwer nie działa.";
+        pushLog("error", "diagnostyka: serwer nieosiągalny — blokada, DNS lub martwy link");
+      }
     } finally {
       diagnosing = false;
       pushLog(ok ? "info" : "error", `diagnostyka: ${summary}`);
@@ -961,7 +1014,8 @@ export function mountNativePlayer(
     if (autoplayPending) attemptPlay();
     revealScreen();
   }
-  function failSource(text, { title, code } = {}) {
+  function failSource(text, { title, code, kind = "network" } = {}) {
+    failureKind = kind;
     clearTimeout(fallbackTimer);
     clearTimeout(watchdogTimer);
     watchdogTimer = 0;
@@ -972,9 +1026,10 @@ export function mountNativePlayer(
       text,
       code,
     });
-    showAlert({ title, text, code });
+    showAlert({ title, text });
     if (current.url && !current.isLocal && autoDiagnosedFor !== current.url) {
       autoDiagnosedFor = current.url;
+      setAlertDiag("Sprawdzam źródło — HTTP, CORS i początek playlisty…");
       diagnoseSource({ auto: true });
     }
   }
@@ -1141,11 +1196,17 @@ export function mountNativePlayer(
         },
       );
       if (!data?.fatal) return;
-      // Bound recovery so a dead or CORS-blocked link fails honestly instead of
-      // retrying forever in the background.
-      if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRetries < 2) {
+      // A manifest/level failure is final: retrying cannot fix CORS, a blocked
+      // host or an expired token, and it only delayed the alert by 15 s before.
+      // Only fragment-level network errors get one cheap retry.
+      const playlistFailure = /manifest|level/i.test(String(data?.details || ""));
+      if (
+        data.type === Hls.ErrorTypes.NETWORK_ERROR &&
+        !playlistFailure &&
+        networkRetries < 1
+      ) {
         networkRetries += 1;
-        status("Przerwano połączenie ze źródłem. Ponawiam…");
+        status("Przerwano pobieranie fragmentu. Ponawiam…");
         try {
           instance.startLoad();
           return;
@@ -1160,7 +1221,10 @@ export function mountNativePlayer(
         } catch {}
       }
       const description = describeHlsError(data);
-      failSource(description.text, description);
+      failSource(description.text, {
+        ...description,
+        kind: data.type === Hls.ErrorTypes.MEDIA_ERROR ? "media" : "network",
+      });
     });
     instance.attachMedia(video);
     instance.loadSource(url);
@@ -1342,6 +1406,16 @@ export function mountNativePlayer(
     else sourceInput.focus();
   });
   on(alertCopy, "click", () => copyLog());
+  on(root.querySelector(".alert-copy-url"), "click", async () => {
+    const url = current.url;
+    if (!url || current.isLocal) return;
+    const ok = await copyText(url);
+    const message = ok
+      ? "Skopiowano link źródła — możesz wkleić go w VLC."
+      : "Nie udało się skopiować linku. Zaznacz go w szczegółach logu.";
+    setAlertStatus(message, ok ? "ok" : "error");
+    pushLog(ok ? "info" : "warn", "kopiowanie samego linku źródła", { ok });
+  });
   on(alertCheck, "click", () => diagnoseSource());
   on(alertDetails, "click", () => {
     const open = alertLog.hidden;
@@ -1483,7 +1557,7 @@ export function mountNativePlayer(
       return;
     }
     const description = describeMediaError();
-    failSource(description.text, description);
+    failSource(description.text, { ...description, kind: "media" });
   });
   on(video, "volumechange", () => {
     syncVolume();

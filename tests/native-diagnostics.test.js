@@ -47,6 +47,9 @@ vi.mock("hls.js", () => {
     loadSource(url) {
       this.url = url;
     }
+    startLoad() {
+      this.starts = (this.starts || 0) + 1;
+    }
     destroy() {
       this.destroyed = true;
     }
@@ -123,8 +126,11 @@ it("turns a media failure into a readable alert with a copyable log", async () =
 
   await vi.waitFor(() =>
     expect(root.querySelector(".alert-diag").textContent).toContain(
-      "CORS",
+      "domena jest zablokowana",
     ),
+  );
+  expect(root.querySelector(".alert-diag").textContent).not.toContain(
+    "Sprawdzam źródło",
   );
 
   const log = root.querySelector(".alert-log");
@@ -143,7 +149,21 @@ it("turns a media failure into a readable alert with a copyable log", async () =
   const copied = clipboard.writeText.mock.calls[0][0];
   expect(copied).toContain("MEDIA_ERR_SRC_NOT_SUPPORTED");
   expect(copied).toContain("https://cdn.example.com/show.mp4");
-  expect(root.querySelector(".alert-diag").textContent).toContain("Skopiowano log");
+  await vi.waitFor(() =>
+    expect(root.querySelector(".alert-status").textContent).toContain(
+      "Skopiowano log",
+    ),
+  );
+
+  root.querySelector(".alert-copy-url").click();
+  await vi.waitFor(() =>
+    expect(clipboard.writeText).toHaveBeenLastCalledWith(
+      "https://cdn.example.com/show.mp4",
+    ),
+  );
+  await vi.waitFor(() =>
+    expect(root.querySelector(".alert-status").textContent).toContain("VLC"),
+  );
   stop();
 });
 
@@ -182,6 +202,74 @@ it("explains an HLS HTTP 403 and logs the hls.js error details", async () => {
   expect(log).toContain("HLS: manifestLoadError");
   expect(log).toContain("HTTP 403");
   expect(log).toContain("diagnostyka: Serwer odpowiedział HTTP 403");
+  stop();
+});
+
+it("distinguishes a CORS refusal from a blocked or dead host", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((url, options) =>
+      options?.mode === "no-cors"
+        ? Promise.resolve({ type: "opaque", status: 0 })
+        : Promise.reject(new TypeError("Failed to fetch")),
+    ),
+  );
+  const stop = mountNativePlayer(root, { title: "Test", local: true });
+  submit("https://cdn.example.com/hls/1080/token");
+  await vi.waitFor(() => expect(instances.length).toBe(1));
+  instances[0].emit("error", {
+    fatal: true,
+    type: "networkError",
+    details: "manifestLoadError",
+    response: { code: 0, text: "" },
+    url: "https://cdn.example.com/hls/1080/token",
+  });
+
+  await vi.waitFor(() =>
+    expect(root.querySelector(".alert-diag").textContent).toContain(
+      "nie pozwala stronie odczytać playlisty",
+    ),
+  );
+  expect(root.querySelector(".alert-diag").textContent).toContain("VLC");
+  root.querySelector(".alert-details").click();
+  await vi.waitFor(() =>
+    expect(root.querySelector(".alert-log").textContent).toContain(
+      "serwer osiągalny, brak nagłówka CORS",
+    ),
+  );
+  const calls = fetch.mock.calls.map((call) => call[1]?.mode);
+  expect(calls).toContain("no-cors");
+  stop();
+});
+
+it("shows the manifest network failure immediately instead of waiting 15 s", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((url, options) =>
+      options?.mode === "no-cors"
+        ? Promise.resolve({ type: "opaque", status: 0 })
+        : Promise.reject(new TypeError("Failed to fetch")),
+    ),
+  );
+  const stop = mountNativePlayer(root, { title: "Test", local: true });
+  submit("https://example.com/hls/1080/token");
+  await vi.waitFor(() => expect(instances.length).toBe(1));
+  instances[0].emit("error", {
+    fatal: true,
+    type: "networkError",
+    details: "manifestLoadError",
+    response: { code: 0, text: "" },
+    url: "https://example.com/hls/1080/token",
+  });
+
+  expect(root.querySelector(".native-alert").hidden).toBe(false);
+  expect(root.querySelector(".alert-title").textContent).toBe(
+    "Brak dostępu do strumienia",
+  );
+  expect(instances[0].starts || 0).toBe(0);
+  await vi.waitFor(() =>
+    expect(root.querySelector(".alert-diag").textContent).toContain("CORS"),
+  );
   stop();
 });
 

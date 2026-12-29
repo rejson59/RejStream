@@ -2163,6 +2163,21 @@ footer button svg {
   background: #ffffff07;
   color: #cbbddf;
 }
+.alert-status {
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 1.6;
+  color: #b9adcd;
+}
+.alert-status.is-ok {
+  color: #a7e8d2;
+}
+.alert-status.is-error {
+  color: #ffb0bc;
+}
+.alert-status:empty {
+  display: none;
+}
 .alert-log {
   margin: 2px 0 0;
   padding: 10px;
