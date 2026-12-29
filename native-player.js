@@ -26,6 +26,11 @@ import {
   Copy,
   CirclePlay,
   Wand2,
+  CircleAlert,
+  FileText,
+  Download,
+  Activity,
+  Bug,
 } from "lucide";
 // Every icon below is rendered through lucide, so the player keeps one soft,
 // rounded language even when it is mounted after the page-wide icon pass.
@@ -54,6 +59,11 @@ const ICONS = {
   Copy,
   CirclePlay,
   Wand2,
+  CircleAlert,
+  FileText,
+  Download,
+  Activity,
+  Bug,
 };
 const icon = (name, className = "") =>
   `<i data-lucide="${name}"${className ? ` class="${className}"` : ""} aria-hidden="true"></i>`;
@@ -70,7 +80,10 @@ export function srtToVtt(text) {
 
 const SOURCES_KEY = "rej-stream-sources-v1";
 const SETTINGS_KEY = "rej-stream-settings-v1";
+const LOG_KEY = "rej-stream-log-v1";
+const PLAYER_REVISION = "2.1";
 const MAX_SOURCES = 8;
+const MAX_LOG = 200;
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 const DEFAULT_SETTINGS = {
   volume: 1,
@@ -104,6 +117,28 @@ function readStore(key, fallback) {
 function writeStore(key, value) {
   try {
     localStorage.setItem(key, JSON.stringify(value));
+  } catch {}
+}
+function readSessionLog() {
+  try {
+    const value = JSON.parse(sessionStorage.getItem(LOG_KEY) || "[]");
+    return Array.isArray(value)
+      ? value
+          .filter(
+            (entry) =>
+              entry &&
+              typeof entry.t === "number" &&
+              typeof entry.message === "string",
+          )
+          .slice(-MAX_LOG)
+      : [];
+  } catch {
+    return [];
+  }
+}
+function storeSessionLog(entries) {
+  try {
+    sessionStorage.setItem(LOG_KEY, JSON.stringify(entries.slice(-MAX_LOG)));
   } catch {}
 }
 
@@ -196,6 +231,13 @@ export function mountNativePlayer(
   let recentFor = "";
   let fallbackTimer = 0;
   let autoplayPending = false;
+  let hlsVersion = "";
+  let diagnosing = false;
+  let autoDiagnosedFor = "";
+  let bufferingLogged = false;
+  let watchdogTimer = 0;
+  let sourceReady = false;
+  const logs = readSessionLog();
   const settings = { ...DEFAULT_SETTINGS, ...readStore(SETTINGS_KEY, {}) };
   const volumeNumber = Number(settings.volume);
   settings.volume = Number.isFinite(volumeNumber)
@@ -232,7 +274,25 @@ export function mountNativePlayer(
         <button class="big-play" aria-label="Odtwórz">${icon("play")}<span class="big-play-halo" aria-hidden="true"></span></button>
         <div class="native-spinner" hidden aria-hidden="true"><span></span><span></span><span></span></div>
         <div class="video-message" role="status">${local ? "Wklej link powyżej albo wybierz plik z urządzenia." : "Wklej link, aby zacząć seans."}</div>
-        <button class="native-retry" type="button" hidden>${icon("rotate-cw")}<span>Spróbuj ponownie</span></button>
+        <div class="native-alert" hidden>
+          <div class="alert-card" role="alert">
+            <span class="alert-icon">${icon("circle-alert")}</span>
+            <div class="alert-main">
+              <strong class="alert-title">Nie udało się odtworzyć</strong>
+              <p class="alert-text"></p>
+              <p class="alert-diag" hidden></p>
+              <div class="alert-actions">
+                <button type="button" class="alert-btn primary alert-copy-log">${icon("copy")}<span>Kopiuj log</span></button>
+                <button type="button" class="alert-btn alert-check">${icon("activity")}<span>Sprawdź źródło</span></button>
+                <button type="button" class="alert-btn alert-retry">${icon("rotate-cw")}<span>Spróbuj ponownie</span></button>
+                <button type="button" class="alert-btn ghost alert-details" aria-expanded="false">${icon("file-text")}<span>Szczegóły</span></button>
+                <a class="alert-btn ghost alert-open" target="_blank" rel="noopener noreferrer" hidden>${icon("arrow-up-right")}<span>Otwórz link</span></a>
+              </div>
+              <pre class="alert-log" hidden aria-label="Log diagnostyczny odtwarzacza"></pre>
+              <p class="alert-foot">Log zawiera pełny adres źródła i zostaje w tej przeglądarce — nic nie wysyłamy.</p>
+            </div>
+          </div>
+        </div>
         <div class="native-controls">
           <div class="native-seek-wrap">
             <div class="native-rail" aria-hidden="true">
@@ -275,8 +335,14 @@ export function mountNativePlayer(
           </div>
           <div class="sheet-actions">
             <button type="button" class="sheet-action opt-copy">${icon("copy")} Kopiuj link do seansu</button>
+            <div class="sheet-action-row">
+              <button type="button" class="sheet-action opt-log">${icon("file-text")} Kopiuj log</button>
+              <button type="button" class="sheet-action opt-log-download">${icon("download")} Pobierz log</button>
+            </div>
             <button type="button" class="sheet-action danger opt-forget">${icon("trash-2")} Wyczyść ostatnie linki</button>
           </div>
+          <p class="sheet-foot-note">${icon("bug")} <span>Log diagnostyczny (także pełny link źródła) zostaje na tym urządzeniu. <button type="button" class="sheet-log-clear">Wyczyść log</button></span></p>
+          <p class="sheet-status" role="status"></p>
           <details class="sheet-help">
             <summary>Skróty klawiszowe</summary>
             <p>Spacja / K — pauza · ← / → — 10 s · J / L — 10 s · ↑ / ↓ — głośność · M — dźwięk · F — pełny ekran · C — napisy · P — obraz w obrazie · 0–9 — skok do procentu · , / . — tempo</p>
@@ -328,7 +394,17 @@ export function mountNativePlayer(
   const message = root.querySelector(".video-message");
   const big = root.querySelector(".big-play");
   const spinner = root.querySelector(".native-spinner");
-  const retry = root.querySelector(".native-retry");
+  const alertBox = root.querySelector(".native-alert");
+  const alertTitle = root.querySelector(".alert-title");
+  const alertText = root.querySelector(".alert-text");
+  const alertDiag = root.querySelector(".alert-diag");
+  const alertLog = root.querySelector(".alert-log");
+  const alertDetails = root.querySelector(".alert-details");
+  const alertOpen = root.querySelector(".alert-open");
+  const alertRetry = root.querySelector(".alert-retry");
+  const alertCheck = root.querySelector(".alert-check");
+  const alertCopy = root.querySelector(".alert-copy-log");
+  const sheetStatus = root.querySelector(".sheet-status");
   const seek = root.querySelector(".native-seek");
   const seekWrap = root.querySelector(".native-seek-wrap");
   const seekTip = root.querySelector(".seek-tip");
@@ -382,6 +458,323 @@ export function mountNativePlayer(
     sourceHint.textContent = text || DEFAULT_HINT;
     sourceHint.classList.toggle("is-error", tone === "error");
     sourceHint.classList.toggle("is-ok", tone === "ok");
+  }
+
+  // --- diagnostics --------------------------------------------------------
+  // A local, copyable log. It never leaves the device unless the viewer copies
+  // it; every failure surface offers that button.
+  function pushLog(level, message, extra) {
+    if (!message) return;
+    const now = Date.now();
+    const last = logs[logs.length - 1];
+    if (
+      last &&
+      last.level === level &&
+      last.message === message &&
+      now - last.t < 1500
+    )
+      return;
+    const entry = { t: now, level, message };
+    if (extra !== undefined) {
+      try {
+        entry.extra = JSON.parse(JSON.stringify(extra));
+      } catch {
+        entry.extra = String(extra);
+      }
+    }
+    logs.push(entry);
+    if (logs.length > MAX_LOG) logs.splice(0, logs.length - MAX_LOG);
+    storeSessionLog(logs);
+    if (!alertLog.hidden) alertLog.textContent = formatLog(120);
+  }
+  function formatLog(tail = 0) {
+    const entries = tail ? logs.slice(-tail) : logs;
+    let native = "?";
+    try {
+      native = video.canPlayType("application/vnd.apple.mpegurl") || "nie";
+    } catch {}
+    const lines = [
+      "RejStream — log diagnostyczny odtwarzacza",
+      `Wersja: ${PLAYER_REVISION} · ${new Date().toISOString()}`,
+      `Strona: ${location.href}`,
+      `Przeglądarka: ${navigator.userAgent || "-"}`,
+      `Platforma: ${navigator.platform || "-"} · okno ${window.innerWidth || 0}x${window.innerHeight || 0} · DPR ${window.devicePixelRatio || 1}`,
+      `Online: ${navigator.onLine !== false} · MSE: ${typeof MediaSource !== "undefined"} · HLS natywny: ${native} · PiP: ${typeof video.requestPictureInPicture === "function"} · FS: ${typeof player.requestFullscreen === "function"}`,
+      `hls.js: ${hls ? hlsVersion || "załadowany (wersja nieznana)" : "niezaładowany"}`,
+      `Źródło: ${current.url || (current.isLocal ? "plik lokalny" : "brak")}`,
+      `Format: ${current.kind || "-"}${current.isLocal ? " (plik lokalny)" : ""} · tytuł: ${nowTitle.textContent || "-"}`,
+      "",
+      "— zdarzenia —",
+      ...entries.map((entry) => {
+        const stamp = new Date(entry.t).toISOString().slice(11, 23);
+        const extra =
+          entry.extra !== undefined
+            ? ` · ${typeof entry.extra === "string" ? entry.extra : JSON.stringify(entry.extra)}`
+            : "";
+        return `[${stamp}] ${String(entry.level || "info").toUpperCase().padEnd(5)} ${entry.message}${extra}`;
+      }),
+    ];
+    return lines.join("\n");
+  }
+  function fallbackCopy(text) {
+    try {
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.setAttribute("readonly", "");
+      area.style.position = "fixed";
+      area.style.top = "-1000px";
+      area.style.opacity = "0";
+      document.body.append(area);
+      area.select();
+      const ok = document.execCommand?.("copy");
+      area.remove();
+      return !!ok;
+    } catch {
+      return false;
+    }
+  }
+  function setSheetStatus(text, tone = "") {
+    sheetStatus.textContent = text || "";
+    sheetStatus.classList.toggle("is-error", tone === "error");
+    sheetStatus.classList.toggle("is-ok", tone === "ok");
+  }
+  async function copyLog() {
+    const text = formatLog();
+    let ok = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        ok = true;
+      }
+    } catch {}
+    if (!ok) ok = fallbackCopy(text);
+    const noteText = ok
+      ? "Skopiowano log diagnostyczny do schowka."
+      : "Nie udało się skopiować. Otwórz „Szczegóły”, zaznacz log i skopiuj ręcznie.";
+    pushLog(ok ? "info" : "warn", noteText);
+    note.textContent = noteText;
+    setSheetStatus(noteText, ok ? "ok" : "error");
+    setAlertDiag(noteText, ok ? "ok" : "error");
+    return ok;
+  }
+  function downloadLog() {
+    try {
+      const blob = new Blob([formatLog()], {
+        type: "text/plain;charset=utf-8",
+      });
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob);
+      link.download = `rejstream-log-${new Date()
+        .toISOString()
+        .replace(/[:.]/g, "-")}.txt`;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(link.href), 2000);
+      note.textContent = "Pobrano log diagnostyczny.";
+      setSheetStatus("Pobrano log diagnostyczny.", "ok");
+      pushLog("info", "log zapisany do pliku");
+    } catch {
+      note.textContent = "Nie udało się pobrać pliku — skopiuj log przyciskiem.";
+      setSheetStatus("Nie udało się pobrać pliku — skopiuj log.", "error");
+    }
+  }
+  function setAlertDiag(text, tone = "") {
+    alertDiag.textContent = text || "";
+    alertDiag.hidden = !text;
+    alertDiag.classList.toggle("is-error", tone === "error");
+    alertDiag.classList.toggle("is-ok", tone === "ok");
+  }
+  function showAlert({ title, text, code } = {}) {
+    alertTitle.textContent = title || "Nie udało się odtworzyć";
+    alertText.textContent = text || "";
+    setAlertDiag("");
+    alertLog.hidden = true;
+    alertLog.textContent = "";
+    alertDetails.setAttribute("aria-expanded", "false");
+    const url = current.isLocal ? "" : current.url;
+    alertOpen.hidden = !url;
+    alertCheck.hidden = !url;
+    if (url) alertOpen.href = url;
+    alertBox.hidden = false;
+    player.classList.add("has-alert");
+    player.classList.remove("is-idle");
+    status("");
+    refreshIcons();
+  }
+  function hideAlert() {
+    alertBox.hidden = true;
+    player.classList.remove("has-alert");
+    alertLog.hidden = true;
+    alertDetails.setAttribute("aria-expanded", "false");
+  }
+  function describeMediaError() {
+    const error = video.error;
+    const code = Number(error?.code) || 0;
+    const names = {
+      0: "MEDIA_ERR_UNKNOWN",
+      1: "MEDIA_ERR_ABORTED",
+      2: "MEDIA_ERR_NETWORK",
+      3: "MEDIA_ERR_DECODE",
+      4: "MEDIA_ERR_SRC_NOT_SUPPORTED",
+    };
+    const messages = {
+      1: ["Odtwarzanie przerwane", "Przeglądarka przerwała pobieranie. Spróbuj ponownie."],
+      2: ["Błąd sieci", "Nie udało się pobrać materiału. Sprawdź połączenie, aktywność linku i CORS."],
+      3: ["Błąd dekodowania", "Plik pobrano, ale kodek lub kontener nie jest obsługiwany przez tę przeglądarkę."],
+      4: ["Źródło odrzucone", "Link mógł wygasnąć, blokować CORS/hotlinking, wymagać dodatkowych nagłówków albo mieć nieobsługiwany format."],
+    };
+    const [title, text] =
+      messages[code] ||
+      ["Nie udało się odtworzyć", "Przeglądarka zgłosiła nieznany błąd odtwarzania."];
+    const detail = error?.message ? ` (${error.message})` : "";
+    return {
+      title,
+      text: `${text} Kod: ${names[code] || "MEDIA_ERR_UNKNOWN"}${detail}.`,
+      code: `${names[code] || "MEDIA_ERR_UNKNOWN"}${detail}`,
+    };
+  }
+  function describeHlsError(data) {
+    const type = data?.type || "?";
+    const details = data?.details || "?";
+    const http = Number(data?.response?.code) || 0;
+    const responseText = data?.response?.text
+      ? String(data.response.text).slice(0, 180)
+      : "";
+    const code = [type, details, http ? `HTTP ${http}` : "", responseText]
+      .filter(Boolean)
+      .join(" · ");
+    if ([401, 403, 404, 410].includes(http))
+      return {
+        title: `Źródło odpowiedziało HTTP ${http}`,
+        text:
+          "Link mógł wygasnąć albo serwer blokuje odtwarzanie z innej strony. " +
+          "Kliknij „Sprawdź źródło”, a jeśli link działa w nowej karcie, problemem jest CORS lub hotlinking.",
+        code,
+      };
+    if (type === "networkError")
+      return {
+        title: "Brak dostępu do strumienia",
+        text:
+          "Playlisty nie udało się pobrać. Najczęściej to brak nagłówka CORS, wygasły token, blokada hotlinkingu albo adres nie jest playlistą HLS.",
+        code,
+      };
+    if (type === "mediaError")
+      return {
+        title: "Błąd dekodowania strumienia",
+        text:
+          "Strumień pobrano, ale przeglądarka nie potrafi zdekodować któregoś fragmentu. Spróbuj innej jakości lub innego źródła.",
+        code,
+      };
+    if (type === "keySystemError")
+      return {
+        title: "Strumień chroniony DRM",
+        text:
+          "Ten materiał wymaga kluczy DRM, których odtwarzacz HTML5 nie obsługuje.",
+        code,
+      };
+    return {
+      title: "Nie udało się odtworzyć strumienia",
+      text:
+        "Sprawdź, czy link jest aktywny i czy źródło pozwala na odtwarzanie z innej domeny (CORS).",
+      code,
+    };
+  }
+  async function diagnoseSource({ auto = false } = {}) {
+    const url = current.isLocal ? "" : current.url;
+    if (!url || diagnosing) return;
+    diagnosing = true;
+    if (!auto) setAlertDiag("Sprawdzam źródło — HTTP, CORS i początek playlisty…");
+    pushLog("info", "diagnostyka: sprawdzam źródło", { auto });
+    let summary = "";
+    let ok = false;
+    try {
+      let response;
+      if (current.kind === "hls") {
+        // GET so the playlist body can be verified for #EXTM3U.
+        response = await fetch(url, {
+          method: "GET",
+          cache: "no-store",
+          credentials: "omit",
+        });
+      } else {
+        try {
+          response = await fetch(url, {
+            method: "HEAD",
+            cache: "no-store",
+            credentials: "omit",
+          });
+        } catch (error) {
+          pushLog("warn", `diagnostyka: HEAD nieudany (${error?.name || error})`);
+          response = await fetch(url, {
+            method: "GET",
+            headers: { Range: "bytes=0-0" },
+            cache: "no-store",
+            credentials: "omit",
+          });
+        }
+      }
+      const type = response.headers.get("content-type") || "brak content-type";
+      const length = response.headers.get("content-length");
+      pushLog(
+        response.ok ? "info" : "warn",
+        `diagnostyka: HTTP ${response.status} ${response.statusText || ""} · ${type}${length ? ` · ${length} B` : ""}`,
+        { url },
+      );
+      if (!response.ok) {
+        summary = `Serwer odpowiedział HTTP ${response.status} ${response.statusText || ""}. To najczęściej wygasły token, brak dostępu lub blokada hotlinkingu.`;
+      } else {
+        ok = true;
+        summary = `Serwer odpowiada: HTTP ${response.status}, ${type}. CORS pozwala przeczytać odpowiedź.`;
+      }
+      if (current.kind === "hls" && response.ok) {
+        let text = "";
+        try {
+          if (response.body?.getReader) {
+            const reader = response.body.getReader();
+            const chunk = await reader.read();
+            text = new TextDecoder().decode(chunk.value || new Uint8Array());
+            try {
+              await reader.cancel();
+            } catch {}
+          } else {
+            text = (await response.text()).slice(0, 400);
+          }
+        } catch (error) {
+          pushLog("warn", `diagnostyka: nie udało się odczytać playlisty (${error?.name || error})`);
+        }
+        if (text) {
+          const isPlaylist = text.trimStart().startsWith("#EXTM3U");
+          pushLog(
+            isPlaylist ? "info" : "warn",
+            isPlaylist
+              ? "diagnostyka: playlista wygląda poprawnie (#EXTM3U)"
+              : "diagnostyka: odpowiedź nie zaczyna się od #EXTM3U",
+            { preview: text.slice(0, 160) },
+          );
+          if (!isPlaylist) {
+            ok = false;
+            summary +=
+              " Odpowiedź nie zaczyna się od #EXTM3U — to może być strona błędu lub inny format, nie playlista HLS.";
+          } else {
+            summary += " Playlista zaczyna się od #EXTM3U.";
+          }
+        }
+      }
+    } catch (error) {
+      ok = false;
+      summary =
+        "Nie udało się odczytać odpowiedzi. To typowy objaw braku CORS, blokady hotlinkingu, wygasłego linku lub mieszanej treści (http na stronie https). Otwórz link w nowej karcie — jeśli tam działa, problemem jest CORS.";
+      pushLog(
+        "error",
+        `diagnostyka: fetch nie doszedł (${error?.name || "Error"}: ${error?.message || error})`,
+      );
+    } finally {
+      diagnosing = false;
+      pushLog(ok ? "info" : "error", `diagnostyka: ${summary}`);
+      if (url === current.url && !current.isLocal)
+        setAlertDiag(summary, ok ? "ok" : "error");
+    }
   }
   function saveSettings() {
     writeStore(SETTINGS_KEY, settings);
@@ -550,23 +943,40 @@ export function mountNativePlayer(
     });
   }
   function markReady() {
+    sourceReady = true;
+    clearTimeout(watchdogTimer);
+    watchdogTimer = 0;
     setLoading(false);
-    retry.hidden = true;
+    hideAlert();
     player.classList.add("has-source");
     if (!video.error) status("");
     if (current.url && !current.isLocal && recentFor !== current.url) {
       recentFor = current.url;
       addRecent(current.url, current.label);
     }
+    pushLog("info", "źródło gotowe do odtwarzania", {
+      duration: Number.isFinite(video.duration) ? video.duration : "live/nieznany",
+      size: `${video.videoWidth || 0}x${video.videoHeight || 0}`,
+    });
     if (autoplayPending) attemptPlay();
     revealScreen();
   }
-  function failSource(text) {
+  function failSource(text, { title, code } = {}) {
     clearTimeout(fallbackTimer);
+    clearTimeout(watchdogTimer);
+    watchdogTimer = 0;
     setLoading(false);
-    status(text);
-    retry.hidden = false;
     autoplayPending = false;
+    bufferingLogged = false;
+    pushLog("error", `odtwarzanie nie powiodło się: ${title || text}`, {
+      text,
+      code,
+    });
+    showAlert({ title, text, code });
+    if (current.url && !current.isLocal && autoDiagnosedFor !== current.url) {
+      autoDiagnosedFor = current.url;
+      diagnoseSource({ auto: true });
+    }
   }
   function updateTime() {
     const duration = video.duration;
@@ -639,7 +1049,11 @@ export function mountNativePlayer(
     video.load();
     status("Ładowanie filmu…");
     setLoading(true);
-    retry.hidden = true;
+    hideAlert();
+    pushLog("info", current.isLocal ? "ładuję plik lokalny natywnie" : "ładuję źródło natywnie", {
+      kind: current.kind,
+      autoplay: !!autoplay,
+    });
     autoplayPending = !!autoplay;
     if (autoplay) attemptPlay();
   }
@@ -648,7 +1062,8 @@ export function mountNativePlayer(
     destroyHls();
     setLoading(true);
     status("Łączenie ze strumieniem HLS…");
-    retry.hidden = true;
+    hideAlert();
+    pushLog("info", "uruchamiam odtwarzanie HLS", { url });
     autoplayPending = !!autoplay;
     try {
       hlsModule ||= await import("hls.js");
@@ -657,6 +1072,11 @@ export function mountNativePlayer(
     }
     if (disposed || token !== loadToken) return;
     const Hls = hlsModule?.default || hlsModule;
+    hlsVersion = Hls?.version || "";
+    pushLog("info", "hls.js gotowy", {
+      version: hlsVersion || "?",
+      supported: !!Hls?.isSupported?.(),
+    });
     if (!Hls || !Hls.isSupported?.()) {
       if (video.canPlayType("application/vnd.apple.mpegurl")) {
         setNative(url, autoplay);
@@ -675,6 +1095,11 @@ export function mountNativePlayer(
     hls = instance;
     instance.on(Hls.Events.MANIFEST_PARSED, () => {
       if (token !== loadToken) return;
+      pushLog("info", "playlista HLS wczytana", {
+        levels: instance.levels?.length || 0,
+        heights: (instance.levels || []).map((level) => level.height || level.bitrate || "?"),
+        audioTracks: instance.audioTracks?.length || 0,
+      });
       buildQuality();
       buildAudio();
       markReady();
@@ -682,22 +1107,40 @@ export function mountNativePlayer(
     instance.on(Hls.Events.LEVEL_SWITCHED, (_event, data) => {
       if (token !== loadToken) return;
       const level = hls?.levels?.[data?.level];
-      setBadge(
-        qualityBadge,
-        level
-          ? level.height
-            ? `${level.height}p`
-            : `${Math.round(level.bitrate / 1000)} kb/s`
-          : "",
-      );
+      const label = level
+        ? level.height
+          ? `${level.height}p`
+          : `${Math.round(level.bitrate / 1000)} kb/s`
+        : "";
+      setBadge(qualityBadge, label);
+      pushLog("info", `jakość strumienia: ${label || data?.level}`, {
+        level: data?.level,
+      });
     });
     instance.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => {
-      if (token === loadToken) buildAudio();
+      if (token !== loadToken) return;
+      pushLog("info", `ścieżki audio: ${instance.audioTracks?.length || 0}`, {
+        selected: instance.audioTrack,
+      });
+      buildAudio();
     });
     let networkRetries = 0;
     let mediaRetries = 0;
     instance.on(Hls.Events.ERROR, (_event, data) => {
-      if (token !== loadToken || !data?.fatal) return;
+      if (token !== loadToken) return;
+      pushLog(
+        data?.fatal ? "error" : "warn",
+        `HLS: ${data?.details || data?.type || "błąd"}`,
+        {
+          fatal: !!data?.fatal,
+          type: data?.type,
+          http: data?.response?.code || 0,
+          reason: data?.reason || "",
+          url: data?.url || data?.frag?.url || "",
+          text: data?.response?.text ? String(data.response.text).slice(0, 180) : "",
+        },
+      );
+      if (!data?.fatal) return;
       // Bound recovery so a dead or CORS-blocked link fails honestly instead of
       // retrying forever in the background.
       if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRetries < 2) {
@@ -716,15 +1159,29 @@ export function mountNativePlayer(
           return;
         } catch {}
       }
-      failSource(
-        "Nie udało się odtworzyć tego strumienia. Sprawdź, czy link jest aktywny i czy źródło pozwala na odtwarzanie z innej domeny (CORS).",
-      );
+      const description = describeHlsError(data);
+      failSource(description.text, description);
     });
     instance.attachMedia(video);
     instance.loadSource(url);
     if (autoplay) attemptPlay();
   }
 
+  function armWatchdog(token) {
+    sourceReady = false;
+    clearTimeout(watchdogTimer);
+    watchdogTimer = setTimeout(() => {
+      if (disposed || token !== loadToken || sourceReady) return;
+      pushLog(
+        "warn",
+        "źródło nie odpowiedziało w 15 s — uruchamiam diagnostykę",
+      );
+      failSource(
+        "Źródło nie odpowiedziało w ciągu 15 sekund. To może być martwy link, blokada CORS, bardzo wolny serwer albo format, którego przeglądarka nie pobiera. Sprawdź adres w nowej karcie i skopiuj log.",
+        { title: "Źródło nie odpowiada" },
+      );
+    }, 15000);
+  }
   function commit(url, { autoplay = true, remember = true } = {}, kind) {
     saveProgress();
     destroyHls();
@@ -743,10 +1200,19 @@ export function mountNativePlayer(
       video.removeAttribute("src");
       video.load();
     }
+    hideAlert();
+    autoDiagnosedFor = "";
+    bufferingLogged = false;
     resumeKey = null;
     recentFor = "";
     key = `url:${url}`;
     tracker = createProgress(key, { label: current.label, episode: key });
+    pushLog("info", "ustawiono nowe źródło", {
+      kind: resolvedKind,
+      label: current.label,
+      url,
+    });
+    armWatchdog(token);
     nowTitle.textContent = current.label;
     setBadge(kindBadge, kindLabel(resolvedKind, url));
     setBadge(qualityBadge, "");
@@ -781,6 +1247,9 @@ export function mountNativePlayer(
     const kind = sourceKind(url);
     if (!url) {
       setHint("To nie wygląda na poprawny adres. Użyj pełnego linku http(s).", "error");
+      pushLog("warn", "odrzucono niepoprawny adres źródła", {
+        raw: String(raw ?? "").slice(0, 300),
+      });
       sourceInput.focus();
       return false;
     }
@@ -789,6 +1258,7 @@ export function mountNativePlayer(
         "To link do serwisu, nie do pliku. Skopiuj bezpośredni adres strumienia .m3u8 albo pliku .mp4.",
         "error",
       );
+      pushLog("warn", "odrzucono link do strony zamiast pliku", { url });
       return false;
     }
     sourceInput.value = url;
@@ -813,10 +1283,12 @@ export function mountNativePlayer(
       const text = await navigator.clipboard.readText();
       if (!text?.trim()) throw new Error("empty");
       sourceInput.value = text.trim();
+      pushLog("info", "wklejono link ze schowka");
       if (openURL(text.trim(), { autoplay: true }))
         setHint("Link wklejony — uruchamiam odtwarzanie.", "ok");
-    } catch {
+    } catch (error) {
       sourceInput.focus();
+      pushLog("warn", `schowek niedostępny (${error?.name || error})`);
       setHint("Przeglądarka nie udostępniła schowka. Wklej link ręcznie (Ctrl / ⌘ + V).", "error");
     }
   });
@@ -863,10 +1335,28 @@ export function mountNativePlayer(
   on(video, "pointerdown", () => player.focus({ preventScroll: true }));
   on(video, "click", toggle);
   on(video, "dblclick", fullscreen);
-  on(retry, "click", () => {
+  on(alertRetry, "click", () => {
+    hideAlert();
     if (current.url && !current.isLocal) openURL(current.url, { autoplay: true });
     else if (current.isLocal) setNative(current.url, false);
     else sourceInput.focus();
+  });
+  on(alertCopy, "click", () => copyLog());
+  on(alertCheck, "click", () => diagnoseSource());
+  on(alertDetails, "click", () => {
+    const open = alertLog.hidden;
+    alertLog.hidden = !open;
+    alertDetails.setAttribute("aria-expanded", open ? "true" : "false");
+    alertLog.textContent = open ? formatLog(120) : "";
+    if (open) alertLog.scrollTop = alertLog.scrollHeight;
+  });
+  on(root.querySelector(".opt-log"), "click", () => copyLog());
+  on(root.querySelector(".opt-log-download"), "click", downloadLog);
+  on(root.querySelector(".sheet-log-clear"), "click", () => {
+    logs.splice(0, logs.length);
+    storeSessionLog(logs);
+    setSheetStatus("Wyczyszczono log diagnostyczny.", "ok");
+    note.textContent = "Wyczyszczono log diagnostyczny.";
   });
   on(root.querySelector(".sheet-close"), "click", () => setSheet(false));
   on(document, "pointerdown", (event) => {
@@ -884,17 +1374,23 @@ export function mountNativePlayer(
     status("");
     scheduleHide();
     saveProgress();
+    pushLog("info", "odtwarzanie", {
+      at: Math.round(video.currentTime * 10) / 10,
+      rate: video.playbackRate,
+    });
   });
   on(video, "pause", () => {
     player.classList.remove("is-playing", "is-idle");
     if (!video.ended) big.hidden = false;
     clearTimeout(hideTimer);
     saveProgress();
+    pushLog("info", "pauza", { at: Math.round(video.currentTime * 10) / 10 });
   });
   on(video, "ended", () => {
     player.classList.remove("is-playing");
     big.hidden = false;
     saveProgress(true);
+    pushLog("info", "koniec materiału");
   });
   on(video, "timeupdate", () => {
     updateTime();
@@ -905,10 +1401,14 @@ export function mountNativePlayer(
   on(video, "loadedmetadata", () => {
     setLoading(false);
     status("");
-    retry.hidden = true;
     const duration = video.duration;
     seek.disabled = !Number.isFinite(duration) || duration <= 0;
     updateTime();
+    pushLog("info", "metadane wideo", {
+      duration: Number.isFinite(duration) ? duration : "live/Infinity",
+      dimensions: `${video.videoWidth || 0}x${video.videoHeight || 0}`,
+      readyState: video.readyState,
+    });
     if (settings.remember && key && resumeKey !== key) {
       resumeKey = key;
       const saved = position(key);
@@ -932,11 +1432,25 @@ export function mountNativePlayer(
   on(video, "waiting", () => {
     setLoading(true);
     if (!video.paused) status("Buforowanie…");
+    if (!bufferingLogged) {
+      bufferingLogged = true;
+      pushLog("warn", "buforowanie — czekam na dane", {
+        at: Math.round(video.currentTime * 10) / 10,
+        readyState: video.readyState,
+        online: navigator.onLine !== false,
+      });
+    }
   });
   on(video, "playing", () => {
     setLoading(false);
     status("");
+    bufferingLogged = false;
+    hideAlert();
+    pushLog("info", "obraz i dźwięk grają");
   });
+  on(video, "stalled", () => pushLog("warn", "przerwany strumień danych (stalled)"));
+  on(window, "offline", () => pushLog("warn", "przeglądarka zgłosiła brak internetu"));
+  on(window, "online", () => pushLog("info", "przeglądarka zgłosiła powrót internetu"));
   on(video, "seeking", () => {
     tracker?.resetSampling();
     setLoading(true);
@@ -948,6 +1462,14 @@ export function mountNativePlayer(
   });
   on(video, "error", () => {
     setLoading(false);
+    const error = video.error;
+    pushLog("error", "błąd elementu video", {
+      code: error?.code || 0,
+      message: error?.message || "",
+      src: current.isLocal ? "blob:plik lokalny" : current.url,
+      networkState: video.networkState,
+      readyState: video.readyState,
+    });
     if (
       current.kind === "unknown" &&
       current.url &&
@@ -956,12 +1478,12 @@ export function mountNativePlayer(
       const token = ++loadToken;
       current.kind = "hls";
       setBadge(kindBadge, "HLS");
+      pushLog("info", "próbuję tego samego linku jako strumienia HLS");
       attachHls(current.url, token, autoplayPending);
       return;
     }
-    failSource(
-      "Nie można wczytać filmu. Źródło może być niedostępne, blokować CORS albo używać nieobsługiwanego kodeka.",
-    );
+    const description = describeMediaError();
+    failSource(description.text, description);
   });
   on(video, "volumechange", () => {
     syncVolume();
@@ -1187,11 +1709,21 @@ export function mountNativePlayer(
       key = `local:${encodeURIComponent(file.name)}:${file.size}:${file.lastModified}`;
       tracker = createProgress(key, { label: file.name, episode: key });
       current = { url: "", kind: "file", label: file.name, isLocal: true };
+      hideAlert();
+      autoDiagnosedFor = "";
+      bufferingLogged = false;
       video.pause();
       video.removeAttribute("src");
       video.load();
       player.classList.remove("is-playing");
       resumeKey = null;
+      pushLog("info", "wybrano plik lokalny", {
+        name: file.name,
+        size: file.size,
+        type: file.type || "?",
+        lastModified: file.lastModified,
+      });
+      armWatchdog(loadToken);
       recentFor = "";
       note.textContent = file.name;
       nowTitle.textContent = file.name;
@@ -1215,6 +1747,15 @@ export function mountNativePlayer(
   renderRecents();
   refreshIcons();
   seek.disabled = true;
+  pushLog("info", "— start odtwarzacza —");
+  pushLog("info", "środowisko", {
+    player: PLAYER_REVISION,
+    ua: navigator.userAgent || "",
+    mse: typeof MediaSource !== "undefined",
+    online: navigator.onLine !== false,
+    screen: `${window.innerWidth || 0}x${window.innerHeight || 0}`,
+    dpr: window.devicePixelRatio || 1,
+  });
   if (initialURL) {
     const kind = sourceKind(initialURL);
     if (kind !== "page") {
@@ -1225,11 +1766,13 @@ export function mountNativePlayer(
 
   return () => {
     saveProgress(true);
+    pushLog("info", "— koniec sesji odtwarzacza —");
     disposed = true;
     destroyHls();
     controller.abort();
     clearTimeout(hideTimer);
     clearTimeout(fallbackTimer);
+    clearTimeout(watchdogTimer);
     video.pause();
     video.removeAttribute("src");
     video.load();
