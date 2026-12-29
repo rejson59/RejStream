@@ -538,6 +538,17 @@ export function mountNativePlayer(
       )
       .join("");
   }
+  function revealScreen() {
+    const screen = player.querySelector(".native-screen");
+    if (!screen?.scrollIntoView) return;
+    const rect = screen.getBoundingClientRect();
+    if (rect.top >= 0 && rect.bottom <= (window.innerHeight || 0)) return;
+    const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+    screen.scrollIntoView({
+      behavior: reduce ? "auto" : "smooth",
+      block: "center",
+    });
+  }
   function markReady() {
     setLoading(false);
     retry.hidden = true;
@@ -548,6 +559,7 @@ export function mountNativePlayer(
       addRecent(current.url, current.label);
     }
     if (autoplayPending) attemptPlay();
+    revealScreen();
   }
   function failSource(text) {
     clearTimeout(fallbackTimer);
