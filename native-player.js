@@ -1,5 +1,63 @@
-import { createProgress, position, formatTime } from "./progress.js";
+import { createProgress, position } from "./progress.js";
 import { escapeHTML } from "./catalog.js";
+import {
+  createIcons,
+  Play,
+  Pause,
+  RotateCcw,
+  RotateCw,
+  Volume2,
+  Volume1,
+  VolumeX,
+  Settings2,
+  Maximize,
+  Minimize,
+  PictureInPicture2,
+  Link2,
+  ClipboardPaste,
+  X,
+  Film,
+  Captions,
+  Trash2,
+  Radio,
+  Repeat,
+  Clock,
+  ArrowUpRight,
+  Copy,
+  CirclePlay,
+  Wand2,
+} from "lucide";
+// Every icon below is rendered through lucide, so the player keeps one soft,
+// rounded language even when it is mounted after the page-wide icon pass.
+const ICONS = {
+  Play,
+  Pause,
+  RotateCcw,
+  RotateCw,
+  Volume2,
+  Volume1,
+  VolumeX,
+  Settings2,
+  Maximize,
+  Minimize,
+  PictureInPicture2,
+  Link2,
+  ClipboardPaste,
+  X,
+  Film,
+  Captions,
+  Trash2,
+  Radio,
+  Repeat,
+  Clock,
+  ArrowUpRight,
+  Copy,
+  CirclePlay,
+  Wand2,
+};
+const icon = (name, className = "") =>
+  `<i data-lucide="${name}"${className ? ` class="${className}"` : ""} aria-hidden="true"></i>`;
+
 export function srtToVtt(text) {
   return (
     "WEBVTT\n\n" +
@@ -9,20 +67,328 @@ export function srtToVtt(text) {
       .replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, "$1.$2")
   );
 }
-const time = (n) =>
-  !Number.isFinite(n)
-    ? "0:00"
-    : `${Math.floor(n / 60)}:${String(Math.floor(n % 60)).padStart(2, "0")}`;
-// Local files remain on-device. Every object URL and listener is released on close.
+
+const SOURCES_KEY = "rej-stream-sources-v1";
+const SETTINGS_KEY = "rej-stream-settings-v1";
+const MAX_SOURCES = 8;
+const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+const DEFAULT_SETTINGS = {
+  volume: 1,
+  muted: false,
+  rate: 1,
+  autohide: true,
+  loop: false,
+  remember: true,
+  cueSize: "100",
+};
+const DEFAULT_HINT =
+  "Wklej bezpośredni link do strumienia HLS (.m3u8) albo pliku wideo. Nie obsługujemy stron ani linków do YouTube — źródło musi pozwalać na odtwarzanie z innej domeny (CORS).";
+
+const clamp = (n, min, max) => Math.min(max, Math.max(min, n));
+const time = (n) => {
+  if (!Number.isFinite(n) || n < 0) return "0:00";
+  const total = Math.floor(n);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = String(total % 60).padStart(2, "0");
+  return h ? `${h}:${String(m).padStart(2, "0")}:${s}` : `${m}:${s}`;
+};
+function readStore(key, fallback) {
+  try {
+    const value = JSON.parse(localStorage.getItem(key) || "null");
+    return value ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+function writeStore(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {}
+}
+
+/** Accepts bare hosts, protocol-relative links and full http(s) URLs only. */
+export function normalizeSourceURL(raw) {
+  let value = String(raw ?? "").trim();
+  if (!value) return "";
+  if (value.startsWith("//")) value = `https:${value}`;
+  else if (/^(?:localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(value))
+    value = `http://${value}`;
+  else if (!/^[a-z][a-z0-9+.-]*:/i.test(value)) value = `https://${value}`;
+  try {
+    const url = new URL(value);
+    if (!["http:", "https:"].includes(url.protocol)) return "";
+    return url.href;
+  } catch {
+    return "";
+  }
+}
+/** Best-effort format detection — links without an extension stay "unknown". */
+export function sourceKind(url) {
+  if (!url) return "";
+  if (/(?:youtube\.com|youtu\.be|vimeo\.com|dailymotion\.com)/i.test(url))
+    return "page";
+  if (
+    /\.m3u8(?:$|[?#])/i.test(url) ||
+    /[?&](?:format|type)=(?:m3u8|hls)\b/i.test(url) ||
+    /\/hls\//i.test(url) ||
+    /\/m3u8\//i.test(url)
+  )
+    return "hls";
+  if (/\.(?:mp4|m4v|webm|ogv|ogg|mov|mkv|ts|m4s)(?:$|[?#])/i.test(url))
+    return "video";
+  return "unknown";
+}
+function hostOf(url) {
+  try {
+    return new URL(url).hostname.replace(/^www\./, "");
+  } catch {
+    return url;
+  }
+}
+function sourceLabel(url) {
+  try {
+    const parsed = new URL(url);
+    const segment = decodeURIComponent(
+      parsed.pathname.split("/").filter(Boolean).pop() || "",
+    );
+    const readable = segment
+      .replace(/\.(?:m3u8|mp4|m4v|webm|mkv|mov|ogg|ogv)$/i, "")
+      .replace(/[_-]+/g, " ")
+      .trim();
+    // Signed CDN links often end in an opaque hash — the host reads better.
+    if (
+      !readable ||
+      readable.length < 4 ||
+      /^[0-9a-f-]{10,}$/i.test(readable) ||
+      /^\d+$/.test(readable)
+    )
+      return hostOf(url);
+    return readable.length <= 68 ? readable : `${readable.slice(0, 65)}…`;
+  } catch {
+    return url;
+  }
+}
+const kindLabel = (kind, url = "") => {
+  if (kind === "hls") return "HLS";
+  if (kind === "file") return "PLIK";
+  if (kind === "video") {
+    const match = /\.(mp4|m4v|webm|mkv|mov|ogg|ogv)(?:$|[?#])/i.exec(url);
+    return match ? match[1].toUpperCase() : "WIDEO";
+  }
+  return "LINK";
+};
+
+/**
+ * Mounts the private player. Sources can be a local file, a pasted direct
+ * video link, or an HLS (.m3u8) stream played through hls.js.
+ */
 export function mountNativePlayer(
   root,
-  { src, title, key, credit = "", license = "", local = false } = {},
+  { src, title = "Twój odtwarzacz", key, credit = "", license = "", local = false } = {},
 ) {
-  let urls = [],
-    disposed = false;
+  let objectURLs = [];
+  let disposed = false;
+  let hls = null;
+  let hlsModule = null;
+  let loadToken = 0;
+  let resumeKey = null;
+  let recentFor = "";
+  let fallbackTimer = 0;
+  let autoplayPending = false;
+  const settings = { ...DEFAULT_SETTINGS, ...readStore(SETTINGS_KEY, {}) };
+  const volumeNumber = Number(settings.volume);
+  settings.volume = Number.isFinite(volumeNumber)
+    ? clamp(volumeNumber, 0, 1)
+    : DEFAULT_SETTINGS.volume;
+  settings.muted = settings.muted === true;
+  settings.autohide = settings.autohide !== false;
+  settings.loop = settings.loop === true;
+  settings.remember = settings.remember !== false;
+  settings.rate = SPEEDS.includes(Number(settings.rate))
+    ? Number(settings.rate)
+    : 1;
+  settings.cueSize = ["100", "125", "150"].includes(String(settings.cueSize))
+    ? String(settings.cueSize)
+    : "100";
+
+  let current = { url: "", kind: "", label: "", isLocal: false };
   let tracker = key ? createProgress(key, { label: title }) : null;
+  const initialURL = normalizeSourceURL(src);
+
+  root.innerHTML = `<section class="native-player" aria-label="Odtwarzacz RejStream">
+    <div class="native-stage">
+      <div class="native-screen">
+        <video playsinline preload="metadata" aria-label="${escapeHTML(title)}"></video>
+        <div class="native-vignette" aria-hidden="true"></div>
+        <div class="native-top">
+          <span class="native-now">${icon("film")}<span class="native-title">${escapeHTML(title)}</span></span>
+          <span class="native-tags">
+            <span class="native-badge kind" hidden></span>
+            <span class="native-badge live" hidden>${icon("radio")} Na żywo</span>
+            <span class="native-badge quality" hidden></span>
+          </span>
+        </div>
+        <button class="big-play" aria-label="Odtwórz">${icon("play")}<span class="big-play-halo" aria-hidden="true"></span></button>
+        <div class="native-spinner" hidden aria-hidden="true"><span></span><span></span><span></span></div>
+        <div class="video-message" role="status">${local ? "Wklej link powyżej albo wybierz plik z urządzenia." : "Wklej link, aby zacząć seans."}</div>
+        <button class="native-retry" type="button" hidden>${icon("rotate-cw")}<span>Spróbuj ponownie</span></button>
+        <div class="native-controls">
+          <div class="native-seek-wrap">
+            <div class="native-rail" aria-hidden="true">
+              <span class="native-buffer"></span>
+              <span class="native-played"></span>
+              <span class="native-knob"></span>
+            </div>
+            <input class="native-seek" type="range" min="0" max="1000" step="1" value="0" aria-label="Pozycja odtwarzania">
+            <output class="seek-tip" hidden></output>
+          </div>
+          <div class="native-buttons">
+            <button class="native-icon native-play-btn" data-action="play" aria-label="Odtwórz / pauza">${icon("play", "i-play")}${icon("pause", "i-pause")}</button>
+            <button class="native-icon native-skip" data-action="back" aria-label="Cofnij 10 sekund">${icon("rotate-ccw")}<span>10</span></button>
+            <button class="native-icon native-skip" data-action="forward" aria-label="Przewiń 10 sekund">${icon("rotate-cw")}<span>10</span></button>
+            <div class="native-volume">
+              <button class="native-icon native-mute" data-action="mute" data-audio="high" aria-label="Wycisz / włącz dźwięk">${icon("volume-2", "v-high")}${icon("volume-1", "v-low")}${icon("volume-x", "v-mute")}</button>
+              <input class="native-volume-slider" type="range" min="0" max="1" step="0.02" value="1" aria-label="Głośność">
+            </div>
+            <output class="native-time">0:00 / 0:00</output>
+            <span class="native-spacer"></span>
+            <button class="native-icon" data-action="settings" aria-label="Ustawienia odtwarzacza" aria-expanded="false" aria-controls="native-settings">${icon("settings-2")}</button>
+            <button class="native-icon" data-action="pip" aria-label="Obraz w obrazie" hidden>${icon("picture-in-picture-2")}</button>
+            <button class="native-icon" data-action="fullscreen" aria-label="Pełny ekran">${icon("maximize", "i-max")}${icon("minimize", "i-min")}</button>
+          </div>
+        </div>
+        <div class="native-sheet" id="native-settings" role="dialog" aria-label="Ustawienia odtwarzacza" hidden>
+          <div class="sheet-head">
+            <strong>${icon("settings-2")} Ustawienia</strong>
+            <button class="sheet-close" type="button" aria-label="Zamknij ustawienia">${icon("x")}</button>
+          </div>
+          <div class="sheet-grid">
+            <label class="sheet-field" data-field="quality" hidden><span>Jakość</span><select class="native-quality" aria-label="Jakość strumienia"><option value="-1">Automatyczna</option></select></label>
+            <label class="sheet-field" data-field="audio" hidden><span>Ścieżka audio</span><select class="native-audio" aria-label="Ścieżka audio"></select></label>
+            <label class="sheet-field"><span>Prędkość</span><select class="native-speed" aria-label="Prędkość odtwarzania">${SPEEDS.map((s) => `<option value="${s}"${s === 1 ? " selected" : ""}>${String(s).replace(".", ",")}×</option>`).join("")}</select></label>
+            <label class="sheet-field"><span>Napisy</span><select class="native-captions" aria-label="Ścieżka napisów"><option value="off">Wyłączone</option></select></label>
+            <label class="sheet-field"><span>Rozmiar napisów</span><select class="opt-cuesize" aria-label="Rozmiar napisów"><option value="100">Standardowy</option><option value="125">Większy</option><option value="150">Największy</option></select></label>
+            <label class="sheet-row"><span>${icon("repeat")} Zapętlaj odtwarzanie</span><input type="checkbox" class="opt-loop"></label>
+            <label class="sheet-row"><span>${icon("wand-2")} Ukrywaj sterowanie w trakcie</span><input type="checkbox" class="opt-autohide" checked></label>
+            <label class="sheet-row"><span>${icon("clock")} Zapamiętuj pozycję</span><input type="checkbox" class="opt-remember" checked></label>
+          </div>
+          <div class="sheet-actions">
+            <button type="button" class="sheet-action opt-copy">${icon("copy")} Kopiuj link do seansu</button>
+            <button type="button" class="sheet-action danger opt-forget">${icon("trash-2")} Wyczyść ostatnie linki</button>
+          </div>
+          <details class="sheet-help">
+            <summary>Skróty klawiszowe</summary>
+            <p>Spacja / K — pauza · ← / → — 10 s · J / L — 10 s · ↑ / ↓ — głośność · M — dźwięk · F — pełny ekran · C — napisy · P — obraz w obrazie · 0–9 — skok do procentu · , / . — tempo</p>
+          </details>
+        </div>
+      </div>
+    </div>
+    <div class="native-panel">
+      <form class="native-source" novalidate>
+        <div class="source-head">
+          <span class="source-eyebrow">${icon("link-2")} Odtwórz z linku</span>
+          <span class="source-formats">${icon("radio")} HLS · M3U8 ${icon("film")} MP4 · WEBM · MKV</span>
+        </div>
+        <div class="native-source-row">
+          <span class="source-glyph" aria-hidden="true">${icon("link-2")}</span>
+          <input class="source-url" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://example.com/stream.m3u8" aria-label="Adres URL źródła wideo">
+          <button type="button" class="source-btn ghost source-paste" title="Wklej link ze schowka">${icon("clipboard-paste")}<span>Wklej</span></button>
+          <button type="submit" class="source-btn primary source-submit">${icon("circle-play")}<span>Odtwórz</span></button>
+        </div>
+        <p class="source-hint">${DEFAULT_HINT}</p>
+      </form>
+      <div class="native-panel-row">
+        ${local ? `<label class="file-button">${icon("film")} <span>Otwórz plik</span><input type="file" class="local-video" accept="video/*,.mkv"></label>` : ""}
+        <label class="file-button">${icon("captions")} <span>Dodaj napisy</span><input type="file" class="local-subs" accept=".vtt,.srt" multiple></label>
+        <span class="resume-note"></span>
+      </div>
+      <div class="recent-sources" hidden>
+        <div class="recent-head"><span>${icon("clock")} Ostatnie linki</span><button type="button" class="recent-clear">Wyczyść</button></div>
+        <div class="recent-list"></div>
+      </div>
+    </div>
+    <p class="player-note">${local ? "Pliki z urządzenia nie są wysyłane na serwer — linki i strumienie ładuje przeglądarka bezpośrednio ze źródła. Ostatnie linki i ustawienia zostają tylko w tej przeglądarce." : "Własny odtwarzacz HTML5 · oryginalna ścieżka audio. Napisy możesz dodać z urządzenia."} Skróty: spacja / K — pauza, ← / → — 10 s, M — dźwięk, F — pełny ekran.</p>
+    ${credit ? `<p class="player-note">${escapeHTML(credit)} <a href="${escapeHTML(license)}" target="_blank" rel="noopener">Licencja i autorzy ${icon("arrow-up-right")}</a></p>` : ""}
+  </section>`;
+
+  const player = root.querySelector(".native-player");
+  // The link box leads the layout, so pasting a source is the first thing a
+  // viewer sees — no scrolling past an empty screen.
+  player.insertBefore(
+    root.querySelector(".native-panel"),
+    player.firstElementChild,
+  );
+  // The settings sheet lives beside the screen, not inside it, so it can grow
+  // past the video edge on short or mobile viewports instead of being clipped.
+  player
+    .querySelector(".native-stage")
+    .append(player.querySelector(".native-sheet"));
+  const video = root.querySelector("video");
+  const message = root.querySelector(".video-message");
+  const big = root.querySelector(".big-play");
+  const spinner = root.querySelector(".native-spinner");
+  const retry = root.querySelector(".native-retry");
+  const seek = root.querySelector(".native-seek");
+  const seekWrap = root.querySelector(".native-seek-wrap");
+  const seekTip = root.querySelector(".seek-tip");
+  const played = root.querySelector(".native-played");
+  const knob = root.querySelector(".native-knob");
+  const buffered = root.querySelector(".native-buffer");
+  const timeOutput = root.querySelector(".native-time");
+  const volume = root.querySelector(".native-volume-slider");
+  const mute = root.querySelector(".native-mute");
+  const speed = root.querySelector(".native-speed");
+  const quality = root.querySelector(".native-quality");
+  const qualityField = root.querySelector('[data-field="quality"]');
+  const audioField = root.querySelector('[data-field="audio"]');
+  const audioSelect = root.querySelector(".native-audio");
+  const captions = root.querySelector(".native-captions");
+  const note = root.querySelector(".resume-note");
+  const sheet = root.querySelector(".native-sheet");
+  const settingsButton = root.querySelector('[data-action="settings"]');
+  const pipButton = root.querySelector('[data-action="pip"]');
+  const kindBadge = root.querySelector(".native-badge.kind");
+  const liveBadge = root.querySelector(".native-badge.live");
+  const qualityBadge = root.querySelector(".native-badge.quality");
+  const nowTitle = root.querySelector(".native-title");
+  const sourceInput = root.querySelector(".source-url");
+  const sourceHint = root.querySelector(".source-hint");
+  const recentsBox = root.querySelector(".recent-sources");
+  const recentsList = root.querySelector(".recent-list");
+  const localVideo = root.querySelector(".local-video");
+  let hideTimer = 0;
+
+  const on = (el, event, fn, options) =>
+    el?.addEventListener(event, fn, { ...options, signal: controller.signal });
+  const controller = new AbortController();
+
+  player.tabIndex = 0;
+
+  function refreshIcons() {
+    try {
+      createIcons({ icons: ICONS, attrs: { "stroke-width": 1.6 } });
+    } catch {}
+  }
+  function status(text) {
+    message.textContent = text;
+    message.hidden = !text;
+  }
+  function setLoading(active) {
+    spinner.hidden = !active;
+    player.classList.toggle("is-loading", !!active);
+  }
+  function setHint(text, tone = "") {
+    sourceHint.textContent = text || DEFAULT_HINT;
+    sourceHint.classList.toggle("is-error", tone === "error");
+    sourceHint.classList.toggle("is-ok", tone === "ok");
+  }
+  function saveSettings() {
+    writeStore(SETTINGS_KEY, settings);
+  }
   function saveProgress(force = false) {
-    return tracker?.sample({
+    if (!settings.remember) return;
+    tracker?.sample({
       time: video.currentTime,
       duration: video.duration,
       playing: !video.paused && !video.seeking && !video.ended,
@@ -31,154 +397,618 @@ export function mountNativePlayer(
       force: force === true,
     });
   }
-  const controller = new AbortController();
-  const on = (el, event, fn) =>
-    el.addEventListener(event, fn, { signal: controller.signal });
-  root.innerHTML = `<section class="native-player"><div class="native-screen"><video playsinline preload="metadata" aria-label="${escapeHTML(title)}"></video><button class="big-play" aria-label="Odtwórz">▶</button><div class="video-message" role="status">${local ? "Wybierz plik wideo z urządzenia." : "Ładowanie filmu…"}</div></div><div class="native-controls"><button data-action="play" aria-label="Odtwórz / pauza">▶</button><button data-action="back" aria-label="Cofnij 10 sekund">−10</button><button data-action="forward" aria-label="Przewiń 10 sekund">+10</button><output class="native-time">0:00 / 0:00</output><input class="native-seek" type="range" min="0" max="100" step="0.1" value="0" aria-label="Pozycja odtwarzania"><button data-action="mute" aria-label="Wycisz / włącz dźwięk">♪</button><input class="native-volume" type="range" min="0" max="1" step="0.05" value="1" aria-label="Głośność"><select class="native-speed" aria-label="Prędkość odtwarzania"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select><button data-action="fullscreen" aria-label="Pełny ekran">⛶</button></div><div class="native-options">${local ? '<label class="file-button">Otwórz wideo<input type="file" class="local-video" accept="video/*,.mkv"></label>' : ""}<label class="file-button">Dodaj napisy VTT / SRT<input type="file" class="local-subs" accept=".vtt,.srt" multiple></label><select class="native-captions" aria-label="Ścieżka napisów"><option value="off">Napisy wyłączone</option></select><span class="resume-note"></span></div><p class="player-note">${local ? "Plik nie jest wysyłany na serwer. Format i kodek muszą być obsługiwane przez przeglądarkę. Aby użyć innego dubbingu, otwórz osobny plik wideo z tą wersją audio." : "Własny odtwarzacz HTML5 · oryginalna ścieżka audio. Napisy możesz dodać z urządzenia."} Skróty po kliknięciu playera: spacja / K — pauza, ← / → — 10 s, M — dźwięk, F — pełny ekran.</p>${credit ? `<p class="player-note">${escapeHTML(credit)} <a href="${license}" target="_blank" rel="noopener">Licencja i autorzy ↗</a></p>` : ""}</section>`;
-  const player = root.querySelector(".native-player"),
-    video = root.querySelector("video"),
-    message = root.querySelector(".video-message"),
-    seek = root.querySelector(".native-seek"),
-    play = root.querySelector('[data-action="play"]'),
-    big = root.querySelector(".big-play"),
-    captions = root.querySelector(".native-captions"),
-    note = root.querySelector(".resume-note");
-  player.tabIndex = 0;
-  const status = (t) => {
-    message.textContent = t;
-    message.hidden = !t;
-  };
-  function setSource(url) {
-    video.pause();
+  function attemptPlay() {
+    if (!video.currentSrc && !video.src && !hls) return;
+    autoplayPending = false;
+    let promise;
+    try {
+      promise = video.play();
+    } catch {
+      return;
+    }
+    if (promise?.catch)
+      promise.catch((error) => {
+        // An empty <video> rejects until media arrives — that is not a policy
+        // block, so keep quiet and let the next ready event try again.
+        if (!video.readyState) {
+          autoplayPending = true;
+          return;
+        }
+        big.hidden = false;
+        status(
+          error?.name === "NotAllowedError"
+            ? "Przeglądarka wstrzymała automatyczne odtwarzanie. Naciśnij play."
+            : "Naciśnij play, aby rozpocząć odtwarzanie.",
+        );
+      });
+  }
+  function toggle() {
+    if (!video.currentSrc && !video.src && !hls) {
+      sourceInput.focus();
+      setHint("Najpierw wklej link do filmu albo wybierz plik.", "error");
+      return;
+    }
+    if (video.paused) attemptPlay();
+    else video.pause();
+  }
+  function skip(seconds) {
+    if (Number.isFinite(video.duration))
+      video.currentTime = clamp(video.currentTime + seconds, 0, video.duration);
+  }
+  function setVolume(value) {
+    video.volume = clamp(value, 0, 1);
+    video.muted = video.volume === 0;
+  }
+  function cycleCaptions() {
+    const options = [...captions.options];
+    if (options.length < 2) {
+      status("Dodaj plik napisów (SRT / VTT), aby je włączyć.");
+      return;
+    }
+    const index = captions.selectedIndex;
+    captions.selectedIndex =
+      index >= options.length - 1 ? 0 : index + 1;
+    captions.dispatchEvent(new Event("change"));
+  }
+  function nudgeSpeed(direction) {
+    const index = SPEEDS.indexOf(Number(video.playbackRate));
+    const next = SPEEDS[clamp((index < 0 ? 2 : index) + direction, 0, SPEEDS.length - 1)];
+    video.playbackRate = next;
+    speed.value = String(next);
+    settings.rate = next;
+    saveSettings();
+    status(`Tempo ${String(next).replace(".", ",")}×`);
+    setTimeout(() => status(""), 1200);
+  }
+  function scheduleHide() {
+    clearTimeout(hideTimer);
+    if (!settings.autohide || video.paused || !sheet.hidden) return;
+    hideTimer = setTimeout(() => {
+      if (!video.paused && sheet.hidden) player.classList.add("is-idle");
+    }, 2800);
+  }
+  function showControls() {
+    player.classList.remove("is-idle");
+    scheduleHide();
+  }
+  function setSheet(open) {
+    if (open) player.classList.remove("is-idle");
+    player.classList.toggle("sheet-open", !!open);
+    sheet.hidden = !open;
+    settingsButton.setAttribute("aria-expanded", open ? "true" : "false");
+    settingsButton.classList.toggle("is-active", open);
+    if (open) {
+      refreshIcons();
+      const first = sheet.querySelector("select, input, button");
+      first?.focus?.({ preventScroll: true });
+    } else {
+      if (sheet.contains(document.activeElement))
+        settingsButton.focus?.({ preventScroll: true });
+      scheduleHide();
+    }
+  }
+  function setBadge(element, text) {
+    element.textContent = text || "";
+    element.hidden = !text;
+  }
+
+  function destroyHls() {
+    clearTimeout(fallbackTimer);
+    fallbackTimer = 0;
+    if (!hls) return;
+    try {
+      hls.destroy();
+    } catch {}
+    hls = null;
+  }
+  function buildQuality() {
+    qualityField.hidden = false;
+    const levels = hls?.levels || [];
+    const entries = levels
+      .map((level, index) => ({
+        index,
+        height: level.height || 0,
+        bitrate: level.bitrate || 0,
+      }))
+      .sort((a, b) => b.height - a.height || b.bitrate - a.bitrate);
+    quality.innerHTML =
+      '<option value="-1">Automatyczna</option>' +
+      entries
+        .map(
+          (entry) =>
+            `<option value="${entry.index}">${
+              entry.height
+                ? `${entry.height}p`
+                : `${Math.round(entry.bitrate / 1000)} kb/s`
+            }</option>`,
+        )
+        .join("");
+    quality.value = "-1";
+  }
+  function buildAudio() {
+    const tracks = hls?.audioTracks || [];
+    audioField.hidden = tracks.length < 2;
+    if (tracks.length < 2) return;
+    audioSelect.innerHTML = tracks
+      .map(
+        (track, index) =>
+          `<option value="${index}"${index === hls.audioTrack ? " selected" : ""}>${escapeHTML(
+            track.name || track.lang || `Ścieżka ${index + 1}`,
+          )}</option>`,
+      )
+      .join("");
+  }
+  function markReady() {
+    setLoading(false);
+    retry.hidden = true;
+    player.classList.add("has-source");
+    if (!video.error) status("");
+    if (current.url && !current.isLocal && recentFor !== current.url) {
+      recentFor = current.url;
+      addRecent(current.url, current.label);
+    }
+    if (autoplayPending) attemptPlay();
+  }
+  function failSource(text) {
+    clearTimeout(fallbackTimer);
+    setLoading(false);
+    status(text);
+    retry.hidden = false;
+    autoplayPending = false;
+  }
+  function updateTime() {
+    const duration = video.duration;
+    const live = duration === Infinity;
+    liveBadge.hidden = !live;
+    if (live) {
+      timeOutput.textContent = "Na żywo";
+      seek.disabled = true;
+      played.style.width = "100%";
+      knob.style.left = "100%";
+    } else {
+      timeOutput.textContent = `${time(video.currentTime)} / ${
+        Number.isFinite(duration) && duration > 0 ? time(duration) : "0:00"
+      }`;
+      const percent = duration ? clamp((video.currentTime / duration) * 100, 0, 100) : 0;
+      played.style.width = `${percent}%`;
+      knob.style.left = `${percent}%`;
+      seek.value = String(Math.round(percent * 10));
+    }
+    let end = 0;
+    try {
+      for (let i = 0; i < video.buffered.length; i++)
+        end = Math.max(end, video.buffered.end(i));
+    } catch {}
+    buffered.style.width =
+      Number.isFinite(duration) && duration > 0
+        ? `${clamp((end / duration) * 100, 0, 100)}%`
+        : live
+          ? "100%"
+          : "0%";
+  }
+  function syncVolume() {
+    const level = video.muted ? 0 : video.volume;
+    volume.value = String(level);
+    mute.dataset.audio = level === 0 ? "mute" : level < 0.5 ? "low" : "high";
+    mute.classList.toggle("is-muted", level === 0);
+  }
+  function currentSourceURL() {
+    return current.isLocal ? "" : current.url;
+  }
+  function addRecent(url, label) {
+    const list = readStore(SOURCES_KEY, [])
+      .filter((item) => item && typeof item.url === "string" && item.url !== url)
+      .slice(0, MAX_SOURCES - 1);
+    list.unshift({ url, label: label || sourceLabel(url), at: Date.now() });
+    writeStore(SOURCES_KEY, list);
+    renderRecents();
+  }
+  function renderRecents() {
+    const list = readStore(SOURCES_KEY, []).filter(
+      (item) => item && typeof item.url === "string",
+    );
+    recentsBox.hidden = list.length === 0;
+    recentsList.innerHTML = list
+      .map(
+        (item, index) => `<div class="recent-item">
+          <button type="button" class="recent-open" data-index="${index}" title="${escapeHTML(item.url)}">
+            <span class="recent-icon">${icon("film")}</span>
+            <span class="native-recent-copy"><b>${escapeHTML(item.label || sourceLabel(item.url))}</b><small>${escapeHTML(hostOf(item.url))}${sourceKind(item.url) === "hls" ? " · HLS" : ""}</small></span>
+          </button>
+          <button type="button" class="recent-remove" data-index="${index}" aria-label="Usuń ${escapeHTML(item.label || sourceLabel(item.url))} z listy">${icon("x")}</button>
+        </div>`,
+      )
+      .join("");
+    refreshIcons();
+  }
+
+  function setNative(url, autoplay) {
     video.src = url;
     video.load();
     status("Ładowanie filmu…");
+    setLoading(true);
+    retry.hidden = true;
+    autoplayPending = !!autoplay;
+    if (autoplay) attemptPlay();
   }
-  function toggle() {
-    if (!video.src) return;
-    if (video.paused)
-      video
-        .play()
-        .catch(() =>
-          status(
-            "Nie można rozpocząć odtwarzania. Sprawdź plik lub spróbuj ponownie.",
-          ),
-        );
-    else video.pause();
-  }
-  function skip(n) {
-    if (Number.isFinite(video.duration))
-      video.currentTime = Math.max(
-        0,
-        Math.min(video.duration, video.currentTime + n),
-      );
-  }
-  async function fullscreen() {
+
+  async function attachHls(url, token, autoplay) {
+    destroyHls();
+    setLoading(true);
+    status("Łączenie ze strumieniem HLS…");
+    retry.hidden = true;
+    autoplayPending = !!autoplay;
     try {
-      if (document.fullscreenElement) await document.exitFullscreen();
-      else if (player.requestFullscreen) await player.requestFullscreen();
-      else if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
-      else status("Pełny ekran nie jest obsługiwany w tej przeglądarce.");
+      hlsModule ||= await import("hls.js");
     } catch {
-      status("Nie udało się włączyć pełnego ekranu.");
+      hlsModule = null;
     }
+    if (disposed || token !== loadToken) return;
+    const Hls = hlsModule?.default || hlsModule;
+    if (!Hls || !Hls.isSupported?.()) {
+      if (video.canPlayType("application/vnd.apple.mpegurl")) {
+        setNative(url, autoplay);
+        return;
+      }
+      failSource(
+        "Ta przeglądarka nie potrafi odtworzyć HLS. Spróbuj w Safari lub Chrome z najnowszą wersją.",
+      );
+      return;
+    }
+    const instance = new Hls({
+      enableWorker: true,
+      backBufferLength: 90,
+      maxBufferLength: 30,
+    });
+    hls = instance;
+    instance.on(Hls.Events.MANIFEST_PARSED, () => {
+      if (token !== loadToken) return;
+      buildQuality();
+      buildAudio();
+      markReady();
+    });
+    instance.on(Hls.Events.LEVEL_SWITCHED, (_event, data) => {
+      if (token !== loadToken) return;
+      const level = hls?.levels?.[data?.level];
+      setBadge(
+        qualityBadge,
+        level
+          ? level.height
+            ? `${level.height}p`
+            : `${Math.round(level.bitrate / 1000)} kb/s`
+          : "",
+      );
+    });
+    instance.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => {
+      if (token === loadToken) buildAudio();
+    });
+    let networkRetries = 0;
+    let mediaRetries = 0;
+    instance.on(Hls.Events.ERROR, (_event, data) => {
+      if (token !== loadToken || !data?.fatal) return;
+      // Bound recovery so a dead or CORS-blocked link fails honestly instead of
+      // retrying forever in the background.
+      if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRetries < 2) {
+        networkRetries += 1;
+        status("Przerwano połączenie ze źródłem. Ponawiam…");
+        try {
+          instance.startLoad();
+          return;
+        } catch {}
+      }
+      if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 1) {
+        mediaRetries += 1;
+        status("Problem z dekodowaniem — próbuję odzyskać obraz…");
+        try {
+          instance.recoverMediaError();
+          return;
+        } catch {}
+      }
+      failSource(
+        "Nie udało się odtworzyć tego strumienia. Sprawdź, czy link jest aktywny i czy źródło pozwala na odtwarzanie z innej domeny (CORS).",
+      );
+    });
+    instance.attachMedia(video);
+    instance.loadSource(url);
+    if (autoplay) attemptPlay();
   }
+
+  function commit(url, { autoplay = true, remember = true } = {}, kind) {
+    saveProgress();
+    destroyHls();
+    clearTimeout(fallbackTimer);
+    const token = ++loadToken;
+    const resolvedKind = kind || sourceKind(url);
+    current = {
+      url,
+      kind: resolvedKind,
+      label: sourceLabel(url),
+      isLocal: false,
+    };
+    video.pause();
+    player.classList.remove("is-playing");
+    if (resolvedKind !== "hls") {
+      video.removeAttribute("src");
+      video.load();
+    }
+    resumeKey = null;
+    recentFor = "";
+    key = `url:${url}`;
+    tracker = createProgress(key, { label: current.label, episode: key });
+    nowTitle.textContent = current.label;
+    setBadge(kindBadge, kindLabel(resolvedKind, url));
+    setBadge(qualityBadge, "");
+    setBadge(liveBadge, "");
+    note.textContent = "";
+    seek.disabled = true;
+    qualityField.hidden = true;
+    audioField.hidden = true;
+    quality.innerHTML = '<option value="-1">Automatyczna</option>';
+    player.classList.add("has-source");
+    if (resolvedKind === "hls") {
+      attachHls(url, token, autoplay);
+    } else {
+      setNative(url, autoplay);
+      if (resolvedKind === "unknown") {
+        // Extension-less links are often HLS; give the native player a chance,
+        // then fall back automatically instead of asking the viewer to guess.
+        clearTimeout(fallbackTimer);
+        fallbackTimer = setTimeout(() => {
+          if (token !== loadToken || video.readyState >= 1) return;
+          current.kind = "hls";
+          setBadge(kindBadge, "HLS");
+          attachHls(url, token, autoplayPending);
+        }, 7000);
+      }
+    }
+    if (remember) recentFor = "";
+  }
+
+  function openURL(raw, options = {}) {
+    const url = normalizeSourceURL(raw);
+    const kind = sourceKind(url);
+    if (!url) {
+      setHint("To nie wygląda na poprawny adres. Użyj pełnego linku http(s).", "error");
+      sourceInput.focus();
+      return false;
+    }
+    if (kind === "page") {
+      setHint(
+        "To link do serwisu, nie do pliku. Skopiuj bezpośredni adres strumienia .m3u8 albo pliku .mp4.",
+        "error",
+      );
+      return false;
+    }
+    sourceInput.value = url;
+    setHint(
+      url.startsWith("http:") && location.protocol === "https:"
+        ? "Uwaga: strona działa po HTTPS, a link po HTTP — przeglądarka może zablokować taki materiał. Preferuj adresy https."
+        : DEFAULT_HINT,
+      url.startsWith("http:") && location.protocol === "https:" ? "error" : "",
+    );
+    commit(url, options, kind);
+    return true;
+  }
+
+  // --- source panel -------------------------------------------------------
+  on(root.querySelector(".native-source"), "submit", (event) => {
+    event.preventDefault();
+    openURL(sourceInput.value, { autoplay: true });
+  });
+  on(root.querySelector(".source-paste"), "click", async () => {
+    try {
+      if (!navigator.clipboard?.readText) throw new Error("no clipboard");
+      const text = await navigator.clipboard.readText();
+      if (!text?.trim()) throw new Error("empty");
+      sourceInput.value = text.trim();
+      if (openURL(text.trim(), { autoplay: true }))
+        setHint("Link wklejony — uruchamiam odtwarzanie.", "ok");
+    } catch {
+      sourceInput.focus();
+      setHint("Przeglądarka nie udostępniła schowka. Wklej link ręcznie (Ctrl / ⌘ + V).", "error");
+    }
+  });
+  on(root.querySelector(".recent-list"), "click", (event) => {
+    const open = event.target.closest(".recent-open");
+    if (open) {
+      const item = readStore(SOURCES_KEY, [])[Number(open.dataset.index)];
+      if (item?.url) {
+        sourceInput.value = item.url;
+        openURL(item.url, { autoplay: true });
+      }
+      return;
+    }
+    const remove = event.target.closest(".recent-remove");
+    if (remove) {
+      const list = readStore(SOURCES_KEY, []);
+      list.splice(Number(remove.dataset.index), 1);
+      writeStore(SOURCES_KEY, list);
+      renderRecents();
+    }
+  });
+  on(root.querySelector(".recent-clear"), "click", () => {
+    writeStore(SOURCES_KEY, []);
+    renderRecents();
+    note.textContent = "Usunięto zapisane linki.";
+  });
+  // --- transport & overlays ----------------------------------------------
   const actions = {
     play: toggle,
     back: () => skip(-10),
     forward: () => skip(10),
     mute: () => {
       video.muted = !video.muted;
+      if (!video.muted && video.volume === 0) video.volume = 0.6;
     },
-    fullscreen,
+    settings: () => setSheet(sheet.hidden),
+    fullscreen: fullscreen,
+    pip: togglePip,
   };
-  root
-    .querySelectorAll("[data-action]")
-    .forEach((b) => on(b, "click", actions[b.dataset.action]));
+  root.querySelectorAll("[data-action]").forEach((button) =>
+    on(button, "click", () => actions[button.dataset.action]?.()),
+  );
   on(big, "click", toggle);
+  on(video, "pointerdown", () => player.focus({ preventScroll: true }));
   on(video, "click", toggle);
+  on(video, "dblclick", fullscreen);
+  on(retry, "click", () => {
+    if (current.url && !current.isLocal) openURL(current.url, { autoplay: true });
+    else if (current.isLocal) setNative(current.url, false);
+    else sourceInput.focus();
+  });
+  on(root.querySelector(".sheet-close"), "click", () => setSheet(false));
+  on(document, "pointerdown", (event) => {
+    if (sheet.hidden) return;
+    if (sheet.contains(event.target) || settingsButton.contains(event.target)) return;
+    setSheet(false);
+  });
+  on(document, "keydown", (event) => {
+    if (event.key === "Escape" && !sheet.hidden) setSheet(false);
+  });
+
   on(video, "play", () => {
-    play.textContent = "Ⅱ";
+    player.classList.add("is-playing");
     big.hidden = true;
     status("");
+    scheduleHide();
+    saveProgress();
   });
   on(video, "pause", () => {
-    play.textContent = "▶";
+    player.classList.remove("is-playing", "is-idle");
+    if (!video.ended) big.hidden = false;
+    clearTimeout(hideTimer);
+    saveProgress();
+  });
+  on(video, "ended", () => {
+    player.classList.remove("is-playing");
     big.hidden = false;
-    saveProgress();
+    saveProgress(true);
   });
-  on(video, "ended", saveProgress);
   on(video, "timeupdate", () => {
-    seek.value = video.duration
-      ? (video.currentTime / video.duration) * 100
-      : 0;
-    root.querySelector(".native-time").textContent =
-      `${time(video.currentTime)} / ${time(video.duration)}`;
+    updateTime();
     saveProgress();
   });
+  on(video, "durationchange", updateTime);
+  on(video, "progress", updateTime);
   on(video, "loadedmetadata", () => {
+    setLoading(false);
     status("");
-    seek.disabled = false;
-    if (key) {
-      const t = position(key);
-      if (t > 0 && t < video.duration) {
-        video.currentTime = t;
-        note.textContent = `Wznowiono od ${formatTime(t)} · plik pozostaje na urządzeniu`;
+    retry.hidden = true;
+    const duration = video.duration;
+    seek.disabled = !Number.isFinite(duration) || duration <= 0;
+    updateTime();
+    if (settings.remember && key && resumeKey !== key) {
+      resumeKey = key;
+      const saved = position(key);
+      if (
+        saved > 2 &&
+        Number.isFinite(duration) &&
+        duration > 0 &&
+        saved < duration - 1
+      ) {
+        video.currentTime = saved;
+        note.textContent = `Wznowiono od ${time(saved)} · zapisane na tym urządzeniu`;
       }
     }
+    markReady();
   });
-  on(video, "seeking", () => tracker?.resetSampling());
-  on(video, "seeked", () => saveProgress(true));
-  on(video, "play", () => saveProgress());
-  on(window, "pagehide", saveProgress);
-  on(video, "waiting", () => status("Buforowanie…"));
-  on(video, "playing", () => status(""));
-  on(video, "error", () =>
-    status(
-      "Nie można wczytać filmu. Źródło może być niedostępne albo kodek nie jest obsługiwany. Możesz otworzyć lokalny plik lub wrócić do źródła.",
-    ),
-  );
-  on(seek, "input", () => {
-    if (Number.isFinite(video.duration))
-      video.currentTime = (video.duration * Number(seek.value)) / 100;
+  on(video, "loadeddata", () => setLoading(false));
+  on(video, "canplay", () => {
+    setLoading(false);
+    if (autoplayPending) attemptPlay();
   });
-  on(root.querySelector(".native-volume"), "input", (e) => {
-    video.volume = +e.target.value;
-    video.muted = false;
+  on(video, "waiting", () => {
+    setLoading(true);
+    if (!video.paused) status("Buforowanie…");
+  });
+  on(video, "playing", () => {
+    setLoading(false);
+    status("");
+  });
+  on(video, "seeking", () => {
+    tracker?.resetSampling();
+    setLoading(true);
+  });
+  on(video, "seeked", () => {
+    setLoading(false);
+    updateTime();
+    saveProgress(true);
+  });
+  on(video, "error", () => {
+    setLoading(false);
+    if (
+      current.kind === "unknown" &&
+      current.url &&
+      !current.isLocal
+    ) {
+      const token = ++loadToken;
+      current.kind = "hls";
+      setBadge(kindBadge, "HLS");
+      attachHls(current.url, token, autoplayPending);
+      return;
+    }
+    failSource(
+      "Nie można wczytać filmu. Źródło może być niedostępne, blokować CORS albo używać nieobsługiwanego kodeka.",
+    );
   });
   on(video, "volumechange", () => {
-    root.querySelector('[data-action="mute"]').textContent =
-      video.muted || video.volume === 0 ? "×" : "♪";
+    syncVolume();
+    settings.volume = video.volume;
+    settings.muted = video.muted;
+    saveSettings();
   });
-  on(
-    root.querySelector(".native-speed"),
-    "change",
-    (e) => (video.playbackRate = +e.target.value),
-  );
-  on(player, "keydown", (e) => {
-    if (["INPUT", "SELECT", "BUTTON", "TEXTAREA"].includes(e.target.tagName))
-      return;
-    const a = {
-      " ": toggle,
-      k: toggle,
-      ArrowLeft: () => skip(-10),
-      ArrowRight: () => skip(10),
-      m: actions.mute,
-      f: fullscreen,
-    }[e.key];
-    if (a) {
-      e.preventDefault();
-      a();
+  on(video, "ratechange", () => {
+    speed.value = String(video.playbackRate);
+    settings.rate = video.playbackRate;
+    saveSettings();
+  });
+  on(window, "pagehide", () => saveProgress(true));
+
+  on(seek, "input", () => {
+    if (Number.isFinite(video.duration) && video.duration > 0)
+      video.currentTime = (video.duration * Number(seek.value)) / 1000;
+  });
+  const showSeekTip = (event) => {
+    if (!Number.isFinite(video.duration) || video.duration <= 0) return;
+    const rect = seekWrap.getBoundingClientRect();
+    const percent = clamp((event.clientX - rect.left) / rect.width, 0, 1);
+    seekTip.hidden = false;
+    seekTip.textContent = time(video.duration * percent);
+    seekTip.style.left = `${percent * 100}%`;
+  };
+  on(seekWrap, "pointermove", showSeekTip);
+  on(seekWrap, "pointerdown", showSeekTip);
+  on(seekWrap, "pointerleave", () => {
+    seekTip.hidden = true;
+  });
+  on(volume, "input", () => setVolume(Number(volume.value)));
+  on(speed, "change", () => {
+    video.playbackRate = Number(speed.value);
+  });
+  on(quality, "change", () => {
+    if (!hls) return;
+    if (quality.value === "-1") {
+      hls.currentLevel = -1;
+      setBadge(qualityBadge, "");
+    } else {
+      hls.currentLevel = Number(quality.value);
     }
+  });
+  on(audioSelect, "change", () => {
+    if (hls) hls.audioTrack = Number(audioSelect.value);
   });
   on(captions, "change", () => {
     [...video.textTracks].forEach(
-      (t, i) =>
-        (t.mode = captions.value === String(i) ? "showing" : "disabled"),
+      (track, index) =>
+        (track.mode = captions.value === String(index) ? "showing" : "disabled"),
     );
+    note.textContent =
+      captions.value === "off"
+        ? ""
+        : `Napisy: ${captions.options[captions.selectedIndex]?.textContent || ""}`;
   });
-  on(root.querySelector(".local-subs"), "change", async (e) => {
-    for (const file of e.target.files) {
+  on(root.querySelector(".local-subs"), "change", async (event) => {
+    for (const file of event.target.files) {
       if (file.size > 5 * 1024 * 1024) {
         status("Plik napisów jest za duży (maks. 5 MB).");
         continue;
@@ -193,50 +1023,205 @@ export function mountNativePlayer(
         continue;
       }
       const url = URL.createObjectURL(new Blob([vtt], { type: "text/vtt" }));
-      urls.push(url);
+      objectURLs.push(url);
       const track = document.createElement("track");
       track.kind = "subtitles";
       track.label = file.name;
       track.src = url;
       video.append(track);
-      const idx = video.querySelectorAll("track").length - 1;
-      const option = new Option(file.name, String(idx));
-      captions.add(option);
-      captions.value = String(idx);
+      const index = video.querySelectorAll("track").length - 1;
+      captions.add(new Option(file.name, String(index)));
+      captions.value = String(index);
       [...video.textTracks].forEach(
-        (t, i) => (t.mode = i === idx ? "showing" : "disabled"),
+        (item, i) => (item.mode = i === index ? "showing" : "disabled"),
       );
       on(track, "error", () =>
         status("Nie udało się odczytać napisów. Sprawdź zawartość pliku."),
       );
     }
-    e.target.value = "";
+    event.target.value = "";
   });
-  const fileInput = root.querySelector(".local-video");
-  if (fileInput)
-    on(fileInput, "change", (e) => {
-      const file = e.target.files[0];
+
+  // --- settings -----------------------------------------------------------
+  root.querySelector(".opt-loop").checked = settings.loop;
+  root.querySelector(".opt-autohide").checked = settings.autohide;
+  root.querySelector(".opt-remember").checked = settings.remember;
+  root.querySelector(".opt-cuesize").value = settings.cueSize;
+  speed.value = String(settings.rate);
+  video.loop = settings.loop;
+  video.volume = settings.volume;
+  video.muted = settings.muted;
+  video.playbackRate = settings.rate;
+  video.dataset.cue = settings.cueSize;
+  syncVolume();
+  on(root.querySelector(".opt-loop"), "change", (event) => {
+    settings.loop = event.target.checked;
+    video.loop = settings.loop;
+    saveSettings();
+  });
+  on(root.querySelector(".opt-autohide"), "change", (event) => {
+    settings.autohide = event.target.checked;
+    saveSettings();
+    if (!settings.autohide) {
+      clearTimeout(hideTimer);
+      player.classList.remove("is-idle");
+    } else scheduleHide();
+  });
+  on(root.querySelector(".opt-remember"), "change", (event) => {
+    settings.remember = event.target.checked;
+    saveSettings();
+    note.textContent = settings.remember
+      ? "Pozycja będzie zapisywana na tym urządzeniu."
+      : "Zapamiętywanie pozycji wyłączone.";
+  });
+  on(root.querySelector(".opt-cuesize"), "change", (event) => {
+    settings.cueSize = event.target.value;
+    video.dataset.cue = settings.cueSize;
+    saveSettings();
+  });
+  on(root.querySelector(".opt-copy"), "click", async () => {
+    const url = currentSourceURL();
+    if (!url) {
+      note.textContent = "Najpierw otwórz link — wtedy skopiujesz gotowy adres seansu.";
+      return;
+    }
+    try {
+      const share = new URL(location.href);
+      share.hash = "local";
+      share.search = "";
+      share.searchParams.set("src", url);
+      await navigator.clipboard.writeText(share.href);
+      note.textContent = "Skopiowano link do tego seansu.";
+    } catch {
+      sourceInput.value = url;
+      sourceInput.select?.();
+      note.textContent = "Skopiuj zaznaczony link ręcznie (Ctrl / ⌘ + C).";
+    }
+  });
+  on(root.querySelector(".opt-forget"), "click", () => {
+    writeStore(SOURCES_KEY, []);
+    renderRecents();
+    note.textContent = "Usunięto listę ostatnich linków.";
+  });
+
+  // --- fullscreen / picture in picture / keyboard -------------------------
+  async function fullscreen() {
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else if (player.requestFullscreen) await player.requestFullscreen();
+      else if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
+      else status("Pełny ekran nie jest obsługiwany w tej przeglądarce.");
+    } catch {
+      status("Nie udało się włączyć pełnego ekranu.");
+    }
+  }
+  async function togglePip() {
+    try {
+      if (document.pictureInPictureElement)
+        await document.exitPictureInPicture();
+      else await video.requestPictureInPicture();
+    } catch {
+      status("Obraz w obrazie nie jest dostępny dla tego źródła.");
+    }
+  }
+  const pipAvailable =
+    typeof video.requestPictureInPicture === "function" &&
+    document.pictureInPictureEnabled !== false;
+  pipButton.hidden = !pipAvailable;
+  on(document, "fullscreenchange", () => {
+    const active = !!document.fullscreenElement;
+    player.classList.toggle("is-fullscreen", active);
+    showControls();
+  });
+
+  on(player, "pointermove", showControls);
+  on(player, "pointerdown", showControls);
+  on(player, "keydown", (event) => {
+    const tag = event.target.tagName;
+    if (["INPUT", "SELECT", "TEXTAREA"].includes(tag)) return;
+    if (tag === "BUTTON" && (event.key === " " || event.key === "Enter")) return;
+    const key = event.key;
+    let handled = true;
+    if (key === " " || key.toLowerCase() === "k") toggle();
+    else if (key === "ArrowLeft" || key.toLowerCase() === "j") skip(-10);
+    else if (key === "ArrowRight" || key.toLowerCase() === "l") skip(10);
+    else if (key === "ArrowUp") setVolume(video.volume + 0.05);
+    else if (key === "ArrowDown") setVolume(video.volume - 0.05);
+    else if (key.toLowerCase() === "m") actions.mute();
+    else if (key.toLowerCase() === "f") fullscreen();
+    else if (key.toLowerCase() === "c") cycleCaptions();
+    else if (key.toLowerCase() === "p" && pipAvailable) togglePip();
+    else if (/^[0-9]$/.test(key) && Number.isFinite(video.duration))
+      video.currentTime = (video.duration * Number(key)) / 10;
+    else if (key === ",") nudgeSpeed(-1);
+    else if (key === ".") nudgeSpeed(1);
+    else if (key === "Escape" && !sheet.hidden) setSheet(false);
+    else handled = false;
+    if (handled) {
+      event.preventDefault();
+      showControls();
+    }
+  });
+  on(player, "focus", refreshIcons);
+
+  if (localVideo)
+    on(localVideo, "change", (event) => {
+      const file = event.target.files?.[0];
       if (!file) return;
       saveProgress();
-      video.pause();
+      destroyHls();
+      clearTimeout(fallbackTimer);
+      ++loadToken;
       key = `local:${encodeURIComponent(file.name)}:${file.size}:${file.lastModified}`;
       tracker = createProgress(key, { label: file.name, episode: key });
-      video.querySelectorAll("track").forEach((t) => t.remove());
-      captions.innerHTML = '<option value="off">Napisy wyłączone</option>';
-      const url = URL.createObjectURL(file);
-      urls.push(url);
-      setSource(url);
+      current = { url: "", kind: "file", label: file.name, isLocal: true };
+      video.pause();
+      video.removeAttribute("src");
+      video.load();
+      player.classList.remove("is-playing");
+      resumeKey = null;
+      recentFor = "";
       note.textContent = file.name;
+      nowTitle.textContent = file.name;
+      setBadge(kindBadge, "PLIK");
+      setBadge(qualityBadge, "");
+      setBadge(liveBadge, "");
+      qualityField.hidden = true;
+      audioField.hidden = true;
+      sourceInput.value = "";
+      setHint(DEFAULT_HINT);
+      video.querySelectorAll("track").forEach((track) => track.remove());
+      captions.innerHTML = '<option value="off">Wyłączone</option>';
+      const url = URL.createObjectURL(file);
+      objectURLs.push(url);
+      current.url = url;
+      player.classList.add("has-source");
+      setNative(url, false);
+      event.target.value = "";
     });
+
+  renderRecents();
+  refreshIcons();
   seek.disabled = true;
-  if (src) setSource(src);
+  if (initialURL) {
+    const kind = sourceKind(initialURL);
+    if (kind !== "page") {
+      sourceInput.value = initialURL;
+      commit(initialURL, { autoplay: true }, kind);
+    }
+  }
+
   return () => {
-    saveProgress();
+    saveProgress(true);
     disposed = true;
+    destroyHls();
     controller.abort();
+    clearTimeout(hideTimer);
+    clearTimeout(fallbackTimer);
     video.pause();
     video.removeAttribute("src");
     video.load();
-    urls.forEach((url) => URL.revokeObjectURL?.(url));
+    objectURLs.forEach((url) => URL.revokeObjectURL?.(url));
+    objectURLs = [];
   };
 }

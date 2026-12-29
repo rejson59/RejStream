@@ -39,6 +39,8 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Info,
+  Link2,
+  Radio,
 } from "lucide";
 import {
   series,
@@ -88,6 +90,8 @@ const icons = {
   ShieldCheck,
   SlidersHorizontal,
   Info,
+  Link2,
+  Radio,
 };
 const icon = (name) => `<i data-lucide="${name}" aria-hidden="true"></i>`;
 const read = (key, fallback) => {
@@ -127,7 +131,7 @@ const seasonState = {},
   filterState = {};
 let dialogFocus = null;
 const app = document.querySelector("#app");
-app.innerHTML = `<a class="skip-link" href="#content">Przejdź do treści</a><aside class="sidebar"><a href="#home" class="brand" aria-label="RejStream — strona główna"><img class="brand-symbol" src="./rejstream-mark.svg" width="36" height="36" alt="">rej<span>stream</span><b>•</b></a><div class="nav-label">TWOJE MIEJSCE NA DOBRE HISTORIE</div><nav aria-label="Menu główne">${navButtons()}</nav><div class="sidebar-bottom"><div class="studio-note">${icon("sparkles")} Poza głównym nurtem.<p>Niezależni twórcy.<br>Nieprzeciętne historie.</p></div><button class="quiet" data-go="local">${icon("film")} Własny odtwarzacz</button><button class="quiet" id="help">${icon("circle-help")} Jak to działa?</button><a class="profile" href="#account"><span class="avatar">R</span><div><span class="profile-heading">Twój kolejny seans</span><small class="profile-message">Zaloguj się i zachowaj swoje postępy.</small></div></a></div></aside><div class="page"><header class="topbar"><a href="#home" class="mobile-brand" aria-label="RejStream — strona główna"><img src="./rejstream-mark.svg" width="30" height="30" alt=""><span>rejstream</span></a><div id="breadcrumbs"></div><label class="search-box">${icon("search")}<input id="search" type="search" placeholder="Znajdź swoją następną obsesję…" aria-label="Szukaj seriali i odcinków"><kbd>/</kbd></label><button class="mobile-search" aria-label="Otwórz wyszukiwanie">${icon("search")}</button><a href="#account" class="avatar header-avatar" aria-label="Konto społeczności">R</a></header><p id="cloud-status" role="status" hidden></p><main id="content" tabindex="-1"></main><footer><a class="brand small" href="#home"><img class="brand-symbol" src="./rejstream-mark.svg" width="28" height="28" alt="">rej<span>stream</span><b>•</b></a><p>Mało przewijania. Dużo dobrych historii.</p><button id="sources">Źródła i twórcy ${icon("arrow-up-right")}</button><span>© ${new Date().getFullYear()} RejStream</span></footer></div><nav class="bottom-nav" aria-label="Menu mobilne">${navButtons(true)}</nav><div class="dialog-backdrop" id="dialog" hidden></div><div id="toast" role="status"></div>`;
+app.innerHTML = `<a class="skip-link" href="#content">Przejdź do treści</a><aside class="sidebar"><a href="#home" class="brand" aria-label="RejStream — strona główna"><img class="brand-symbol" src="./rejstream-mark.svg" width="36" height="36" alt="">rej<span>stream</span><b>•</b></a><div class="nav-label">TWOJE MIEJSCE NA DOBRE HISTORIE</div><nav aria-label="Menu główne">${navButtons()}</nav><div class="sidebar-bottom"><div class="studio-note">${icon("sparkles")} Poza głównym nurtem.<p>Niezależni twórcy.<br>Nieprzeciętne historie.</p></div><button class="quiet" data-go="local">${icon("film")} Odtwarzacz i linki</button><button class="quiet" id="help">${icon("circle-help")} Jak to działa?</button><a class="profile" href="#account"><span class="avatar">R</span><div><span class="profile-heading">Twój kolejny seans</span><small class="profile-message">Zaloguj się i zachowaj swoje postępy.</small></div></a></div></aside><div class="page"><header class="topbar"><a href="#home" class="mobile-brand" aria-label="RejStream — strona główna"><img src="./rejstream-mark.svg" width="30" height="30" alt=""><span>rejstream</span></a><div id="breadcrumbs"></div><label class="search-box">${icon("search")}<input id="search" type="search" placeholder="Znajdź swoją następną obsesję…" aria-label="Szukaj seriali i odcinków"><kbd>/</kbd></label><button class="mobile-search" aria-label="Otwórz wyszukiwanie">${icon("search")}</button><a href="#account" class="avatar header-avatar" aria-label="Konto społeczności">R</a></header><p id="cloud-status" role="status" hidden></p><main id="content" tabindex="-1"></main><footer><a class="brand small" href="#home"><img class="brand-symbol" src="./rejstream-mark.svg" width="28" height="28" alt="">rej<span>stream</span><b>•</b></a><p>Mało przewijania. Dużo dobrych historii.</p><button id="sources">Źródła i twórcy ${icon("arrow-up-right")}</button><span>© ${new Date().getFullYear()} RejStream</span></footer></div><nav class="bottom-nav" aria-label="Menu mobilne">${navButtons(true)}</nav><div class="dialog-backdrop" id="dialog" hidden></div><div id="toast" role="status"></div>`;
 let entryNudgeDismissed = false;
 const dismissedEpisodeNudges = new Set();
 let loginReturn = null;
@@ -175,7 +179,7 @@ function navButtons(mobile = false) {
       icon: "clock",
       label: mobile ? "Historia" : "Historia oglądania",
     },
-    ...(mobile ? [{ key: "local", icon: "film", label: "Mój player" }] : []),
+    ...(mobile ? [{ key: "local", icon: "film", label: "Player" }] : []),
   ]
     .map(
       (n) =>
@@ -188,6 +192,14 @@ const thumb = (id, size = "hqdefault") =>
   `https://i.ytimg.com/vi/${id}/${size}.jpg`;
 const isSaved = (key) => favorites.includes(key);
 const route = () => location.hash.slice(1).split("/").filter(Boolean);
+// A shareable ?src= link can open the private player with the stream ready.
+let sharedSource = (() => {
+  try {
+    return new URLSearchParams(location.search).get("src") || "";
+  } catch {
+    return "";
+  }
+})();
 function go(path) {
   if (location.hash === `#${path}`) render();
   else location.hash = path;
@@ -487,7 +499,7 @@ function loadEmbed(force = false) {
     : `<span>${e.isTrailer ? "Ten zwiastun jest osobnym materiałem z polskim dubbingiem. Napisy PL są zamawiane, jeżeli autor je udostępnił." : e.polishInline ? "Polskie audio jest w tym uploadzie od razu." : e.polishTrack ? "Polski dubbing wybierz ręcznie w ustawieniach źródłowego odtwarzacza (⚙)." : "Oryginalny materiał. Dostępne języki sprawdzisz w ustawieniach źródła."}</span>`;
 }
 function localPage() {
-  return `<section class="section local-section"><div class="page-heading"><span class="eyebrow">TYLKO TY I TWOJA HISTORIA</span><h1>Twój prywatny seans<span>.</span></h1><p>Otwórz legalnie posiadany plik z urządzenia. Niczego nie wysyłamy na serwer.</p></div><div id="native-mount"></div><div class="local-tips"><span>${icon("film")} Pliki obsługiwane przez przeglądarkę</span><span>${icon("captions")} Własne napisy SRT i VTT</span><span>${icon("shield-check")} Pliki pozostają na urządzeniu</span></div></section>`;
+  return `<section class="section local-section"><div class="page-heading"><span class="eyebrow">TWÓJ EKRAN · TWOJE ŹRÓDŁA</span><h1>Wklej link albo otwórz plik<span>.</span></h1><p>Gotowy adres strumienia HLS (.m3u8) lub pliku wideo uruchomisz od razu — bez wtyczek. Możesz też otworzyć własny plik albo dodać napisy.</p></div><div id="native-mount"></div><div class="local-tips"><span>${icon("link-2")} Linki HLS i MP4</span><span>${icon("captions")} Własne napisy SRT i VTT</span><span>${icon("shield-check")} Pliki pozostają na urządzeniu</span><span>${icon("radio")} Płynne strumienie z hls.js</span></div></section>`;
 }
 function empty(title, description, action, path) {
   return `<div class="empty-state">${icon("search")}<h3>${title}</h3><p>${description}</p><button class="button secondary" data-go="${path}">${action} ${icon("arrow-right")}</button></div>`;
@@ -567,9 +579,9 @@ function render() {
       loginReturn = location.hash.slice(1) || "home";
     }),
   );
-  document.title = `${show ? show.title : page === "account" ? "Konto społeczności" : page === "history" ? "Historia oglądania" : page === "saved" ? "Moja lista" : page === "local" ? "Twój player" : "Odkrywaj historie"} · RejStream`;
+  document.title = `${show ? show.title : page === "account" ? "Konto społeczności" : page === "history" ? "Historia oglądania" : page === "saved" ? "Moja lista" : page === "local" ? "Odtwarzacz i linki" : "Odkrywaj historie"} · RejStream`;
   const crumb = document.querySelector("#breadcrumbs");
-  crumb.innerHTML = `<a href="#home">Odkrywaj</a><span>/</span><b>${show ? show.title : page === "library" ? "Seriale" : page === "account" ? "Konto społeczności" : page === "history" ? "Historia oglądania" : page === "saved" ? "Moja lista" : page === "local" ? "Własny player" : "Strona główna"}</b>`;
+  crumb.innerHTML = `<a href="#home">Odkrywaj</a><span>/</span><b>${show ? show.title : page === "library" ? "Seriale" : page === "account" ? "Konto społeczności" : page === "history" ? "Historia oglądania" : page === "saved" ? "Moja lista" : page === "local" ? "Odtwarzacz" : "Strona główna"}</b>`;
   document.querySelectorAll("[data-nav]").forEach((n) => {
     const active =
       n.dataset.nav ===
@@ -678,11 +690,14 @@ function render() {
         showToast(error.message || "Błąd logowania przez wspólne konto.");
       }
     });
-  if (page === "local")
+  if (page === "local") {
     dispose = mountNativePlayer(document.querySelector("#native-mount"), {
-      title: "Lokalny plik",
+      title: "Twój odtwarzacz",
       local: true,
+      src: sharedSource || "",
     });
+    sharedSource = null;
+  }
   if (focusedId) document.getElementById(focusedId)?.focus();
 }
 function bindContent() {
@@ -801,8 +816,8 @@ function showDialog(type, key) {
     type === "languages"
       ? `<span class="eyebrow">AUDIO I NAPISY</span><h2>Oglądaj po swojemu.</h2><p>${show?.languageNote || ""}</p><ol><li>Otwórz wybrany odcinek.</li><li>W odtwarzaczu wybierz koło zębate.</li><li>Wybierz <b>Ścieżkę dźwiękową</b> lub <b>Napisy</b>.</li></ol><p>Nie wyświetlamy fikcyjnej listy wersji językowych. Ostateczna lista jest dostępna w samym źródle; osadzenie nie udostępnia nam pełnej listy ścieżek.</p>`
       : type === "sources"
-        ? `<span class="eyebrow">STWORZONE PRZEZ LUDZI Z PASJĄ</span><h2>Historie należą do twórców.</h2><p>RejStream jest niezależnym katalogiem. Oficjalne materiały odtwarzamy z YouTube, bez ukrywania oznaczeń i reklam. Dostępność zależy od autora i regionu.</p><div class="creator-list">${series.map((s) => `<a href="${s.channel}" target="_blank" rel="noopener"><span><b>${s.title}</b><small>${s.creator}</small></span>${icon("arrow-up-right")}</a>`).join("")}</div><p>Grafiki promocyjne GLITCH: <a href="https://www.glitchprod.com/our-shows" target="_blank" rel="noopener">oficjalny katalog twórców ↗</a>. Pozostałe okładki: plakat Helluva Boss i oficjalna zapowiedź Metal Family. Grafiki należą do ich autorów.</p><p>Polskie fanduby są nieoficjalne. Własny player służy Twoim lokalnym plikom; nie wysyła ich do sieci. Biblioteka jest aktualizowana ręcznie, ostatni przegląd: 25.10.2026.</p>`
-        : `<span class="eyebrow">TWOJE HISTORIE, ZAPISANE NA KONCIE</span><h2>Wybierz świat. Włącz historię.</h2><p>Otwórz stronę serialu, wybierz sezon i odcinek. Kolejność zmienisz nad listą. Ikoną ✓ możesz ręcznie oznaczyć obejrzane odcinki; postęp zapisujemy na koncie przez API YouTube, gdy odtwarzacz je udostępnia.</p><p>Historia, pozycje, Moja lista i obejrzane wymagają zalogowania kontem społeczności. Gościom nie zapisujemy historii. Do własnych plików służy sekcja „Mój player”.</p><p>Szukaj tytułów seriali w katalogu, a odcinków na stronie konkretnego serialu. Skrót / otwiera wyszukiwanie, Escape zamyka ten panel.</p>`;
+        ? `<span class="eyebrow">STWORZONE PRZEZ LUDZI Z PASJĄ</span><h2>Historie należą do twórców.</h2><p>RejStream jest niezależnym katalogiem. Oficjalne materiały odtwarzamy z YouTube, bez ukrywania oznaczeń i reklam. Dostępność zależy od autora i regionu.</p><div class="creator-list">${series.map((s) => `<a href="${s.channel}" target="_blank" rel="noopener"><span><b>${s.title}</b><small>${s.creator}</small></span>${icon("arrow-up-right")}</a>`).join("")}</div><p>Grafiki promocyjne GLITCH: <a href="https://www.glitchprod.com/our-shows" target="_blank" rel="noopener">oficjalny katalog twórców ↗</a>. Pozostałe okładki: plakat Helluva Boss i oficjalna zapowiedź Metal Family. Grafiki należą do ich autorów.</p><p>Polskie fanduby są nieoficjalne. Odtwarzacz przyjmuje linki do strumieni (HLS/m3u8) i pliki lokalne; plików nie wysyłamy na serwer. Biblioteka jest aktualizowana ręcznie, ostatni przegląd: 25.10.2026.</p>`
+        : `<span class="eyebrow">TWOJE HISTORIE, ZAPISANE NA KONCIE</span><h2>Wybierz świat. Włącz historię.</h2><p>Otwórz stronę serialu, wybierz sezon i odcinek. Kolejność zmienisz nad listą. Ikoną ✓ możesz ręcznie oznaczyć obejrzane odcinki; postęp zapisujemy na koncie przez API YouTube, gdy odtwarzacz je udostępnia.</p><p>Historia, pozycje, Moja lista i obejrzane wymagają zalogowania kontem społeczności. Gościom nie zapisujemy historii. Linki HLS i pliki wideo otworzysz w sekcji „Odtwarzacz i linki”.</p><p>Szukaj tytułów seriali w katalogu, a odcinków na stronie konkretnego serialu. Skrót / otwiera wyszukiwanie, Escape zamyka ten panel.</p>`;
   const dialog = document.querySelector("#dialog");
   dialog.innerHTML = `<section class="dialog-box" role="dialog" aria-modal="true" aria-label="${type === "languages" ? "Audio i napisy" : "Informacje o RejStream"}"><button class="dialog-close" aria-label="Zamknij">${icon("x")}</button>${body}</section>`;
   dialog.hidden = false;
