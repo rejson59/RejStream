@@ -101,10 +101,13 @@ it("shows external-only episodes without a fake stream", async () => {
     "primevideo.com",
   );
 });
-it("opens local player and disposes it when navigating away", async () => {
+it("opens local player with a URL source box and disposes it when navigating away", async () => {
   await navigate("local");
   expect(document.querySelector("video")).not.toBeNull();
   expect(document.querySelector(".local-subs").accept).toBe(".vtt,.srt");
+  expect(document.querySelector(".source-url")).not.toBeNull();
+  expect(document.querySelector(".source-submit")).not.toBeNull();
+  expect(document.querySelector(".native-panel").nextElementSibling.className).toContain("native-stage");
   await navigate("home");
   expect(document.querySelector("video")).toBeNull();
   expect(document.querySelector(".recent-card")).not.toBeNull();
